@@ -43,15 +43,9 @@ type TunnelConfig struct {
   RegisterPath   string        `yaml:"register-path"`
 }
 
+// Main RunTimeInfo used through the application.
 type RTI struct {
 	Config            GARAConfig
-	// ServerCertificate string
-	// ServerPrivateKey  string
-	// StartHTTPServer   bool
-	// StartHTTPSServer  bool
-	// HTTPServerPort    int
-	// HTTPSServerPort   int
-	// InternalWSPort    int
 }
 
 // TunnelRequestMeta is sent as a TextMessage over the internal WebSocket.
@@ -65,6 +59,8 @@ type TunnelRequestMeta struct {
 	Query   string              `json:"query"`
 	Headers map[string][]string `json:"headers"`
 	HasBody bool                `json:"has_body"`
+	AppID   string              `json:"app_id,omitempty"`
+	StartTS int64               `json:"start_ts,omitempty"`
 }
 
 // TunnelStreamFrame is sent as a TextMessage by the upstream worker to stream
@@ -94,5 +90,6 @@ type PendingStream struct {
 
 type WSWorkerConn struct {
 	conn    *websocket.Conn
+	appID   string
 	writeMu sync.Mutex
 }

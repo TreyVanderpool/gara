@@ -48,14 +48,6 @@ func main() {
 		"search":  1024,
 	} )
 
-	primaryMux := http.NewServeMux()
-	// primaryMux.HandleFunc( fmt.Sprintf( "GET /%s", strings.TrimPrefix( gcRTI.Config.HTTPS.HealthPath, "/" ) ), func(w http.ResponseWriter, r *http.Request ) {
-	// 	w.Header().Set( "Content-Type", "application/json" )
-	// 	w.WriteHeader( http.StatusOK )
-	// 	_ = json.NewEncoder(w).Encode( map[string]string{ "status": "ok" } )
-	// })
-	primaryMux.HandleFunc( "/", primaryPassThroughHandler( reg ) )
-
 	// Start the internal WebSocket server first.
 	// Make sure it's up and running before accepting any HTTP requests that need
 	// to be tunneled to the internal WebSocket workers.
@@ -66,11 +58,11 @@ func main() {
 	}
 
 	if gcRTI.Config.HTTPS.Active {
-		primaryHTTPS = startHTTPSServer( lcWaitGroup, lcErrorChannel )
+		primaryHTTPS = startHTTPSServer( reg, lcWaitGroup, lcErrorChannel )
 	}
 
 	if gcRTI.Config.HTTP.Active {
-		primaryHTTP = startHTTPServer( lcWaitGroup, lcErrorChannel )
+		primaryHTTP = startHTTPServer( reg, lcWaitGroup, lcErrorChannel )
 	}
 
 	waitForShutdown( primaryHTTP, primaryHTTPS, internalWS, lcWaitGroup, lcErrorChannel )
@@ -79,13 +71,16 @@ func main() {
 //-------------------------------------------------------------------
 // Function: startHTTPSServer
 //-------------------------------------------------------------------
-func startHTTPSServer( acWaitGroup *sync.WaitGroup, acErrorChannel chan error ) ( *http.Server ) {
+func startHTTPSServer( acTunnel *TunnelRegistry, acWaitGroup *sync.WaitGroup, acErrorChannel chan error ) ( *http.Server ) {
 	primaryMux := http.NewServeMux()
-	primaryMux.HandleFunc( fmt.Sprintf( "GET /%s", strings.TrimPrefix( gcRTI.Config.HTTPS.HealthPath, "/" ) ), func(w http.ResponseWriter, r *http.Request ) {
-		w.Header().Set( "Content-Type", "application/json" )
-		w.WriteHeader( http.StatusOK )
-		_ = json.NewEncoder(w).Encode( map[string]string{ "status": "ok" } )
-	})
+	if lsHealthPath := strings.TrimPrefix( gcRTI.Config.HTTPS.HealthPath, "/" ); lsHealthPath != "" {
+		primaryMux.HandleFunc( fmt.Sprintf( "GET /%s", lsHealthPath ), func(w http.ResponseWriter, r *http.Request ) {
+			w.Header().Set( "Content-Type", "application/json" )
+			w.WriteHeader( http.StatusOK )
+			_ = json.NewEncoder(w).Encode( map[string]string{ "status": "ok" } )
+		})
+	}
+	primaryMux.HandleFunc( "/", primaryPassThroughHandler( acTunnel ) )
 
 	primaryHTTPS := &http.Server{
 		Addr:              fmt.Sprintf(":%d", gcRTI.Config.HTTPS.Port),
@@ -114,13 +109,16 @@ func startHTTPSServer( acWaitGroup *sync.WaitGroup, acErrorChannel chan error ) 
 //-------------------------------------------------------------------
 // Function: startHTTPServer
 //-------------------------------------------------------------------
-func startHTTPServer( acWaitGroup *sync.WaitGroup, acErrorChannel chan error ) ( *http.Server ) {
+func startHTTPServer( acTunnel *TunnelRegistry, acWaitGroup *sync.WaitGroup, acErrorChannel chan error ) ( *http.Server ) {
 	primaryMux := http.NewServeMux()
-	primaryMux.HandleFunc( fmt.Sprintf( "GET /%s", strings.TrimPrefix( gcRTI.Config.HTTP.HealthPath, "/" ) ), func(w http.ResponseWriter, r *http.Request ) {
-		w.Header().Set( "Content-Type", "application/json" )
-		w.WriteHeader( http.StatusOK )
-		_ = json.NewEncoder(w).Encode( map[string]string{ "status": "ok" } )
-	})
+	if lsHealthPath := strings.TrimPrefix( gcRTI.Config.HTTP.HealthPath, "/" ); lsHealthPath != "" {
+		primaryMux.HandleFunc( fmt.Sprintf( "GET /%s", lsHealthPath ), func(w http.ResponseWriter, r *http.Request ) {
+			w.Header().Set( "Content-Type", "application/json" )
+			w.WriteHeader( http.StatusOK )
+			_ = json.NewEncoder(w).Encode( map[string]string{ "status": "ok" } )
+		})
+	}
+	primaryMux.HandleFunc( "/", primaryPassThroughHandler( acTunnel ) )
 
 	primaryHTTP := &http.Server{
 		Addr:              fmt.Sprintf( ":%d", gcRTI.Config.HTTP.Port ),
@@ -304,41 +302,48 @@ func (r *TunnelRegistry) shardFor(reqID string) *pendingShard {
 //-------------------------------------------------------------------
 // Function: getOrCreateAppLocked
 //-------------------------------------------------------------------
-func (r *TunnelRegistry) getOrCreateAppLocked(appName string) *appState {
-	st, ok := r.apps[appName]
+func (r *TunnelRegistry) getOrCreateAppLocked(appKey string) *appState {
+	st, ok := r.apps[appKey]
 	if ok {
 		return st
 	}
 	limit := r.defaultLimit
-	if custom, exists := r.appLimits[appName]; exists && custom > 0 {
+	if custom, exists := r.appLimits[appKey]; exists && custom > 0 {
 		limit = custom
+	} else if baseName, _, hasID := strings.Cut(appKey, ":"); hasID {
+		if custom, exists := r.appLimits[baseName]; exists && custom > 0 {
+			limit = custom
+		}
 	}
 	st = &appState{
 		sem: make(chan struct{}, limit),
 	}
-	r.apps[appName] = st
+	r.apps[appKey] = st
 	return st
 }
 
 //-------------------------------------------------------------------
 // Function: register
 //-------------------------------------------------------------------
-func (r *TunnelRegistry) register(appName string, conn *websocket.Conn) *WSWorkerConn {
-	w := &WSWorkerConn{conn: conn}
+func (r *TunnelRegistry) register(appKey string, appID string, conn *websocket.Conn) *WSWorkerConn {
+	w := &WSWorkerConn{
+		conn:  conn,
+		appID: appID,
+	}
 	r.mu.Lock()
-	st := r.getOrCreateAppLocked(appName)
+	st := r.getOrCreateAppLocked(appKey)
 	st.workers = append(st.workers, w)
 	r.mu.Unlock()
-	log.Printf("registered internal websocket for app=%q (remote=%s)", appName, conn.RemoteAddr())
+	log.Printf("registered internal websocket for app=%q (remote=%s)", appKey, conn.RemoteAddr())
 	return w
 }
 
 //-------------------------------------------------------------------
 // Function: unregister
 //-------------------------------------------------------------------
-func (r *TunnelRegistry) unregister(appName string, target *WSWorkerConn) {
+func (r *TunnelRegistry) unregister(appKey string, target *WSWorkerConn) {
 	r.mu.Lock()
-	st, ok := r.apps[appName]
+	st, ok := r.apps[appKey]
 	if ok {
 		filtered := st.workers[:0]
 		for _, item := range st.workers {
@@ -349,11 +354,14 @@ func (r *TunnelRegistry) unregister(appName string, target *WSWorkerConn) {
 		st.workers = filtered
 		if len(st.workers) == 0 {
 			st.rrIndex = 0
+			if len(st.sem) == 0 {
+				delete(r.apps, appKey)
+			}
 		}
 	}
 	r.mu.Unlock()
 	target.close()
-	log.Printf("unregistered internal websocket for app=%q", appName)
+	log.Printf("unregistered internal websocket for app=%q", appKey)
 }
 
 //-------------------------------------------------------------------
@@ -529,6 +537,52 @@ func parseAppPrefix(path string) (appName string, subPath string, ok bool) {
 }
 
 //-------------------------------------------------------------------
+// Function: getAppIDHeader
+//-------------------------------------------------------------------
+func getAppIDHeader(acReq *http.Request) string {
+	appID := strings.TrimSpace(acReq.Header.Get("app_id"))
+	if appID == "" {
+		if vals, ok := acReq.Header["app_id"]; ok && len(vals) > 0 {
+			appID = strings.TrimSpace(vals[0])
+		}
+	}
+	return appID
+}
+
+//-------------------------------------------------------------------
+// Function: isValidUUID
+//-------------------------------------------------------------------
+func isValidUUID(asVal string) bool {
+	if len(asVal) != 36 {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		c := asVal[i]
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+//-------------------------------------------------------------------
+// Function: buildAppKey
+//-------------------------------------------------------------------
+func buildAppKey(asAppName, asAppID string) string {
+	if asAppID == "" {
+		return asAppName
+	}
+	return fmt.Sprintf("%s:%s", asAppName, strings.ToLower(asAppID))
+}
+
+//-------------------------------------------------------------------
 // Function: registerHandler
 //-------------------------------------------------------------------
 func registerHandler(reg *TunnelRegistry) http.HandlerFunc {
@@ -547,14 +601,22 @@ func registerHandler(reg *TunnelRegistry) http.HandlerFunc {
 			return
 		}
 
-		conn, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			log.Printf("internal ws upgrade failed for app=%q: %v", appName, err)
+		appID := getAppIDHeader(r)
+		if appID != "" && !isValidUUID(appID) {
+			http.Error(w, "invalid app_id header: must be a valid UUID", http.StatusBadRequest)
 			return
 		}
 
-		worker := reg.register(appName, conn)
-		defer reg.unregister(appName, worker)
+		appKey := buildAppKey(appName, appID)
+
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			log.Printf("internal ws upgrade failed for app=%q: %v", appKey, err)
+			return
+		}
+
+		worker := reg.register(appKey, appID, conn)
+		defer reg.unregister(appKey, worker)
 
 		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
 		conn.SetPongHandler(func(string) error {
@@ -565,7 +627,7 @@ func registerHandler(reg *TunnelRegistry) http.HandlerFunc {
 			msgType, msg, err := conn.ReadMessage()
 			if err != nil {
 				if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
-					log.Printf("internal ws closed unexpectedly for app=%q: %v", appName, err)
+					log.Printf("internal ws closed unexpectedly for app=%q: %v", appKey, err)
 				}
 				return
 			}
@@ -592,6 +654,8 @@ func registerHandler(reg *TunnelRegistry) http.HandlerFunc {
 //-------------------------------------------------------------------
 func primaryPassThroughHandler(reg *TunnelRegistry) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		startTS := time.Now().UnixNano()
+
 		if websocket.IsWebSocketUpgrade(r) {
 			http.Error(w, "websockets are not supported on primary http/https ports", http.StatusBadRequest)
 			return
@@ -602,6 +666,14 @@ func primaryPassThroughHandler(reg *TunnelRegistry) http.HandlerFunc {
 			http.NotFound(w, r)
 			return
 		}
+
+		appID := getAppIDHeader(r)
+		if appID != "" && !isValidUUID(appID) {
+			http.Error(w, "invalid app_id header: must be a valid UUID", http.StatusBadRequest)
+			return
+		}
+
+		appKey := buildAppKey(appName, appID)
 
 		bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBody))
 		if err != nil {
@@ -630,9 +702,11 @@ func primaryPassThroughHandler(reg *TunnelRegistry) http.HandlerFunc {
 			Query:   r.URL.RawQuery,
 			Headers: fwdHeaders,
 			HasBody: len(bodyBytes) > 0,
+			AppID:   appID,
+			StartTS: startTS,
 		}
 
-		stream, cleanup, err := reg.openStream(appName, meta, bodyBytes)
+		stream, cleanup, err := reg.openStream(appKey, meta, bodyBytes)
 		if err != nil {
 			switch {
 			case errors.Is(err, ErrTooManyInFlight):
