@@ -10,31 +10,43 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const envConfigFile = "GARA_CONFIG"
+const (
+	envConfigFile      = "GARA_CONFIG"
+	envGitHubToken     = "GITHUB_TOKEN"
+	defaultMetricsPath = "/__metrics"
+	defaultDeployPath  = "/__deploy"
+)
 
 func defaultGARAConfig() GARAConfig {
 	return GARAConfig{
 		HTTPS: HTTPSConfig{
-			Active:        false,
-			Port:          443,
-			HeaderTimeout: 5 * time.Second,
-			ReadTimeout:   15 * time.Second,
-			WriteTimeout:  5 * time.Minute,
-			IdleTimeout:   60 * time.Second,
+			Active:         false,
+			Port:           443,
+			HeaderTimeout:  5 * time.Second,
+			ReadTimeout:    15 * time.Second,
+			WriteTimeout:   5 * time.Minute,
+			IdleTimeout:    60 * time.Second,
+			MetricsEnabled: false,
+			MetricsPath:    defaultMetricsPath,
 		},
 		HTTP: HTTPConfig{
-			Active:        true,
-			Port:          80,
-			HeaderTimeout: 5 * time.Second,
-			ReadTimeout:   15 * time.Second,
-			WriteTimeout:  5 * time.Minute,
-			IdleTimeout:   60 * time.Second,
+			Active:         true,
+			Port:           80,
+			HeaderTimeout:  5 * time.Second,
+			ReadTimeout:    15 * time.Second,
+			WriteTimeout:   5 * time.Minute,
+			IdleTimeout:    60 * time.Second,
+			MetricsEnabled: false,
+			MetricsPath:    defaultMetricsPath,
 		},
 		Tunnel: TunnelConfig{
 			InternalWSPort: 11806,
 			ReadTimeout:    10 * time.Second,
 			WriteTimeout:   10 * time.Second,
 			IdleTimeout:    120 * time.Second,
+		},
+		Deploy: DeployConfig{
+			Path: defaultDeployPath,
 		},
 	}
 }
@@ -72,8 +84,25 @@ func InitializeGARA() *RTI {
 		panic( err.Error() )
 	}
 
-	if lcConfig.HTTP.Active && ( lcConfig.HTTP.Port < 1 || lcConfig.HTTP.Port > 65535 ) {
-		panic( "Invalid HTTP server port: " + fmt.Sprint( lcConfig.HTTP.Port ) )
+	lcConfig.GitHub.Token = strings.TrimSpace( lcConfig.GitHub.Token )
+	if lsEnvToken := strings.TrimSpace( os.Getenv( envGitHubToken ) ); lsEnvToken != "" {
+		lcConfig.GitHub.Token = lsEnvToken
+	}
+	lcConfig.GitHub.APIBaseURL = strings.TrimSpace( lcConfig.GitHub.APIBaseURL )
+	lcConfig.Deploy.AppsPath = strings.TrimSpace( lcConfig.Deploy.AppsPath )
+	lcConfig.Deploy.Path = strings.TrimSpace( lcConfig.Deploy.Path )
+
+	if lcConfig.Deploy.AppsPath != "" && strings.Trim( lcConfig.Deploy.Path, "/" ) == "" {
+		panic( "Deploy apps-path is configured but deploy.path is empty" )
+	}
+
+	if lcConfig.HTTP.Active {
+		if lcConfig.HTTP.Port < 1 || lcConfig.HTTP.Port > 65535 {
+			panic( "Invalid HTTP server port: " + fmt.Sprint( lcConfig.HTTP.Port ) )
+		}
+		if lcConfig.HTTP.MetricsEnabled && strings.Trim( strings.TrimSpace( lcConfig.HTTP.MetricsPath ), "/" ) == "" {
+			panic( "HTTP metrics are enabled but metrics-path is empty" )
+		}
 	}
 
 	if lcConfig.HTTPS.Active {
@@ -82,6 +111,9 @@ func InitializeGARA() *RTI {
 		}
 		if lcConfig.HTTPS.CertFile == "" || lcConfig.HTTPS.KeyFile == "" {
 			panic( "HTTPS server is active but cert-file or key-file is empty" )
+		}
+		if lcConfig.HTTPS.MetricsEnabled && strings.Trim( strings.TrimSpace( lcConfig.HTTPS.MetricsPath ), "/" ) == "" {
+			panic( "HTTPS metrics are enabled but metrics-path is empty" )
 		}
 	}
 
