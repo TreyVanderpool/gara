@@ -16,8 +16,11 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -43,7 +46,7 @@ func main() {
 	var primaryHTTPS *http.Server
 	var primaryHTTP *http.Server
 
-	reg := NewTunnelRegistry( 512, map[string]int{
+	reg := NewTunnelStart( 512, map[string]int{
 		"billing": 256,
 		"search":  1024,
 	} )
@@ -57,30 +60,66 @@ func main() {
 		log.Fatalf( "failed to start internal WS server: %v", err )
 	}
 
+	var deployMgr *DeployManager
+	if gcRTI.Config.Deploy.AppsPath != "" {
+		deployMgr = NewDeployManager( gcRTI.Config )
+		// Start all previously deployed applications that have a start.sh script.
+		deployMgr.StartDeployedApps()
+	}
+
 	if gcRTI.Config.HTTPS.Active {
-		primaryHTTPS = startHTTPSServer( reg, lcWaitGroup, lcErrorChannel )
+		primaryHTTPS = startHTTPSServer( reg, deployMgr, lcWaitGroup, lcErrorChannel )
 	}
 
 	if gcRTI.Config.HTTP.Active {
-		primaryHTTP = startHTTPServer( reg, lcWaitGroup, lcErrorChannel )
+		primaryHTTP = startHTTPServer( reg, deployMgr, lcWaitGroup, lcErrorChannel )
 	}
 
 	waitForShutdown( primaryHTTP, primaryHTTPS, internalWS, lcWaitGroup, lcErrorChannel )
 }
 
 //-------------------------------------------------------------------
-// Function: startHTTPSServer
+// Function: normalizeMetricsPath
 //-------------------------------------------------------------------
-func startHTTPSServer( acTunnel *TunnelRegistry, acWaitGroup *sync.WaitGroup, acErrorChannel chan error ) ( *http.Server ) {
+func normalizeMetricsPath( asMetricsPath string ) string {
+	lsPath := strings.TrimPrefix( strings.TrimSpace( asMetricsPath ), "/" )
+	if lsPath == "" {
+		lsPath = strings.TrimPrefix( defaultMetricsPath, "/" )
+	}
+	return lsPath
+}
+
+//-------------------------------------------------------------------
+// Function: newPrimaryMux
+//-------------------------------------------------------------------
+func newPrimaryMux( acTunnel *TunnelStart, asHealthPath string, abMetricsEnabled bool, asMetricsPath string, acDeployMgr *DeployManager, asDeployPath string ) *http.ServeMux {
 	primaryMux := http.NewServeMux()
-	if lsHealthPath := strings.TrimPrefix( gcRTI.Config.HTTPS.HealthPath, "/" ); lsHealthPath != "" {
+	if lsHealthPath := strings.TrimPrefix( strings.TrimSpace( asHealthPath ), "/" ); lsHealthPath != "" {
 		primaryMux.HandleFunc( fmt.Sprintf( "GET /%s", lsHealthPath ), func(w http.ResponseWriter, r *http.Request ) {
 			w.Header().Set( "Content-Type", "application/json" )
 			w.WriteHeader( http.StatusOK )
 			_ = json.NewEncoder(w).Encode( map[string]string{ "status": "ok" } )
 		})
 	}
+	if abMetricsEnabled {
+		lsMetricsPath := normalizeMetricsPath( asMetricsPath )
+		primaryMux.HandleFunc( fmt.Sprintf( "GET /%s", lsMetricsPath ), metricsHandler( acTunnel ) )
+	}
+	if acDeployMgr != nil && acDeployMgr.appsPath != "" {
+		lsDeployPath := normalizeDeployPath( asDeployPath )
+		handler := deployHandler( acDeployMgr )
+		primaryMux.HandleFunc( fmt.Sprintf( "GET /%s", lsDeployPath ), handler )
+		primaryMux.HandleFunc( fmt.Sprintf( "POST /%s", lsDeployPath ), handler )
+	}
 	primaryMux.HandleFunc( "/", primaryPassThroughHandler( acTunnel ) )
+	return primaryMux
+}
+
+//-------------------------------------------------------------------
+// Function: startHTTPSServer
+//-------------------------------------------------------------------
+func startHTTPSServer( acTunnel *TunnelStart, acDeployMgr *DeployManager, acWaitGroup *sync.WaitGroup, acErrorChannel chan error ) ( *http.Server ) {
+	primaryMux := newPrimaryMux( acTunnel, gcRTI.Config.HTTPS.HealthPath, gcRTI.Config.HTTPS.MetricsEnabled, gcRTI.Config.HTTPS.MetricsPath, acDeployMgr, gcRTI.Config.Deploy.Path )
 
 	primaryHTTPS := &http.Server{
 		Addr:              fmt.Sprintf(":%d", gcRTI.Config.HTTPS.Port),
@@ -98,6 +137,12 @@ func startHTTPSServer( acTunnel *TunnelRegistry, acWaitGroup *sync.WaitGroup, ac
 	go func() {
 		defer acWaitGroup.Done()
 		log.Printf("Primary HTTPS server listening on https://localhost%s (no WS)", primaryHTTPS.Addr)
+		if gcRTI.Config.HTTPS.MetricsEnabled {
+			log.Printf("HTTPS metrics endpoint enabled at https://localhost%s/%s", primaryHTTPS.Addr, normalizeMetricsPath( gcRTI.Config.HTTPS.MetricsPath ))
+		}
+		if acDeployMgr != nil && acDeployMgr.appsPath != "" {
+			log.Printf("HTTPS deploy endpoint enabled at https://localhost%s/%s", primaryHTTPS.Addr, normalizeDeployPath( gcRTI.Config.Deploy.Path ))
+		}
 		if err := primaryHTTPS.ListenAndServeTLS( gcRTI.Config.HTTPS.CertFile, gcRTI.Config.HTTPS.KeyFile ); err != nil && ! errors.Is(err, http.ErrServerClosed) {
 			acErrorChannel <- err
 		}
@@ -109,16 +154,8 @@ func startHTTPSServer( acTunnel *TunnelRegistry, acWaitGroup *sync.WaitGroup, ac
 //-------------------------------------------------------------------
 // Function: startHTTPServer
 //-------------------------------------------------------------------
-func startHTTPServer( acTunnel *TunnelRegistry, acWaitGroup *sync.WaitGroup, acErrorChannel chan error ) ( *http.Server ) {
-	primaryMux := http.NewServeMux()
-	if lsHealthPath := strings.TrimPrefix( gcRTI.Config.HTTP.HealthPath, "/" ); lsHealthPath != "" {
-		primaryMux.HandleFunc( fmt.Sprintf( "GET /%s", lsHealthPath ), func(w http.ResponseWriter, r *http.Request ) {
-			w.Header().Set( "Content-Type", "application/json" )
-			w.WriteHeader( http.StatusOK )
-			_ = json.NewEncoder(w).Encode( map[string]string{ "status": "ok" } )
-		})
-	}
-	primaryMux.HandleFunc( "/", primaryPassThroughHandler( acTunnel ) )
+func startHTTPServer( acTunnel *TunnelStart, acDeployMgr *DeployManager, acWaitGroup *sync.WaitGroup, acErrorChannel chan error ) ( *http.Server ) {
+	primaryMux := newPrimaryMux( acTunnel, gcRTI.Config.HTTP.HealthPath, gcRTI.Config.HTTP.MetricsEnabled, gcRTI.Config.HTTP.MetricsPath, acDeployMgr, gcRTI.Config.Deploy.Path )
 
 	primaryHTTP := &http.Server{
 		Addr:              fmt.Sprintf( ":%d", gcRTI.Config.HTTP.Port ),
@@ -134,6 +171,12 @@ func startHTTPServer( acTunnel *TunnelRegistry, acWaitGroup *sync.WaitGroup, acE
 	go func() {
 		defer acWaitGroup.Done()
 		log.Printf( "Primary HTTP server listening on http://localhost%s (no WS)", primaryHTTP.Addr )
+		if gcRTI.Config.HTTP.MetricsEnabled {
+			log.Printf( "HTTP metrics endpoint enabled at http://localhost%s/%s", primaryHTTP.Addr, normalizeMetricsPath( gcRTI.Config.HTTP.MetricsPath ) )
+		}
+		if acDeployMgr != nil && acDeployMgr.appsPath != "" {
+			log.Printf( "HTTP deploy endpoint enabled at http://localhost%s/%s", primaryHTTP.Addr, normalizeDeployPath( gcRTI.Config.Deploy.Path ) )
+		}
 		if err := primaryHTTP.ListenAndServe(); err != nil && !errors.Is( err, http.ErrServerClosed ) {
 			acErrorChannel <- err
 		}
@@ -145,9 +188,9 @@ func startHTTPServer( acTunnel *TunnelRegistry, acWaitGroup *sync.WaitGroup, acE
 //-------------------------------------------------------------------
 // Function: startInternalWSServer
 //-------------------------------------------------------------------
-func startInternalWSServer( acTunnel *TunnelRegistry, acWaitGroup *sync.WaitGroup, acErrorChannel chan error ) ( *http.Server, error ) {
+func startInternalWSServer( acTunnel *TunnelStart, acWaitGroup *sync.WaitGroup, acErrorChannel chan error ) ( *http.Server, error ) {
 	lcInternalWSMux := http.NewServeMux()
-	lcInternalWSMux.HandleFunc( fmt.Sprintf( "GET /%s", strings.TrimPrefix( gcRTI.Config.Tunnel.RegisterPath, "/" ) ), registerHandler( acTunnel ) )
+	lcInternalWSMux.HandleFunc( fmt.Sprintf( "GET /%s", strings.TrimPrefix( gcRTI.Config.Tunnel.StartPath, "/" ) ), startHandler( acTunnel ) )
 
 	lcWSServer := &http.Server{
 		Addr:              fmt.Sprintf( ":%d", gcRTI.Config.Tunnel.InternalWSPort ),
@@ -168,8 +211,8 @@ func startInternalWSServer( acTunnel *TunnelRegistry, acWaitGroup *sync.WaitGrou
 
 	go func() {
 		defer acWaitGroup.Done()
-		log.Printf( "Internal WS registration server listening on ws://localhost%s/%s",
-			lcWSServer.Addr, strings.TrimPrefix( gcRTI.Config.Tunnel.RegisterPath, "/" ) )
+		log.Printf( "Internal WS start server listening on ws://localhost%s/%s",
+			lcWSServer.Addr, strings.TrimPrefix( gcRTI.Config.Tunnel.StartPath, "/" ) )
 		close( lcReady )
 		if err := lcWSServer.Serve( lcListener ); err != nil && !errors.Is( err, http.ErrServerClosed ) {
 			acErrorChannel <- err
@@ -248,26 +291,39 @@ type pendingShard struct {
 }
 
 type appState struct {
-	workers []*WSWorkerConn
-	rrIndex int
-	sem     chan struct{}
+	appName           string
+	appID             string
+	startedAt         time.Time
+	workers           []*WSWorkerConn
+	rrIndex           int
+	sem               chan struct{}
+	totalRequests     atomic.Int64
+	completedRequests atomic.Int64
+	failedRequests    atomic.Int64
+	rejectedRequests  atomic.Int64
 }
 
-// TunnelRegistry manages active WebSocket connections, per-app concurrency limits,
+// TunnelStart manages active WebSocket connections, per-app concurrency limits,
 // and a sharded map of active streaming responses.
-type TunnelRegistry struct {
+type TunnelStart struct {
 	mu           sync.RWMutex
 	apps         map[string]*appState
 	defaultLimit int
 	appLimits    map[string]int
+	startedAt    time.Time
+
+	totalRequests     atomic.Int64
+	completedRequests atomic.Int64
+	failedRequests    atomic.Int64
+	rejectedRequests  atomic.Int64
 
 	shards [pendingShardCount]pendingShard
 }
 
 //-------------------------------------------------------------------
-// Function: NewTunnelRegistry
+// Function: NewTunnelStart
 //-------------------------------------------------------------------
-func NewTunnelRegistry(defaultLimit int, perAppLimits map[string]int) *TunnelRegistry {
+func NewTunnelStart(defaultLimit int, perAppLimits map[string]int) *TunnelStart {
 	if defaultLimit <= 0 {
 		defaultLimit = defaultMaxInFlight
 	}
@@ -278,10 +334,11 @@ func NewTunnelRegistry(defaultLimit int, perAppLimits map[string]int) *TunnelReg
 		}
 	}
 
-	reg := &TunnelRegistry{
+	reg := &TunnelStart{
 		apps:         make(map[string]*appState),
 		defaultLimit: defaultLimit,
 		appLimits:    copiedLimits,
+		startedAt:    time.Now().UTC(),
 	}
 	for i := range reg.shards {
 		reg.shards[i].entries = make(map[string]*PendingStream)
@@ -292,7 +349,7 @@ func NewTunnelRegistry(defaultLimit int, perAppLimits map[string]int) *TunnelReg
 //-------------------------------------------------------------------
 // Function: shardFor
 //-------------------------------------------------------------------
-func (r *TunnelRegistry) shardFor(reqID string) *pendingShard {
+func (r *TunnelStart) shardFor(reqID string) *pendingShard {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(reqID))
 	idx := binary.BigEndian.Uint32(h.Sum(nil)) % pendingShardCount
@@ -302,46 +359,56 @@ func (r *TunnelRegistry) shardFor(reqID string) *pendingShard {
 //-------------------------------------------------------------------
 // Function: getOrCreateAppLocked
 //-------------------------------------------------------------------
-func (r *TunnelRegistry) getOrCreateAppLocked(appKey string) *appState {
+func (r *TunnelStart) getOrCreateAppLocked(appKey string) *appState {
 	st, ok := r.apps[appKey]
 	if ok {
 		return st
 	}
+	baseName, appID, hasID := strings.Cut(appKey, ":")
 	limit := r.defaultLimit
 	if custom, exists := r.appLimits[appKey]; exists && custom > 0 {
 		limit = custom
-	} else if baseName, _, hasID := strings.Cut(appKey, ":"); hasID {
+	} else if hasID {
 		if custom, exists := r.appLimits[baseName]; exists && custom > 0 {
 			limit = custom
 		}
 	}
 	st = &appState{
-		sem: make(chan struct{}, limit),
+		appName:   baseName,
+		appID:     appID,
+		startedAt: time.Now().UTC(),
+		sem:       make(chan struct{}, limit),
 	}
 	r.apps[appKey] = st
 	return st
 }
 
 //-------------------------------------------------------------------
-// Function: register
+// Function: start
 //-------------------------------------------------------------------
-func (r *TunnelRegistry) register(appKey string, appID string, conn *websocket.Conn) *WSWorkerConn {
+func (r *TunnelStart) start(appKey string, appID string, conn *websocket.Conn) *WSWorkerConn {
+	remoteAddr := ""
+	if conn != nil && conn.RemoteAddr() != nil {
+		remoteAddr = conn.RemoteAddr().String()
+	}
 	w := &WSWorkerConn{
-		conn:  conn,
-		appID: appID,
+		conn:        conn,
+		appID:       appID,
+		remoteAddr:  remoteAddr,
+		connectedAt: time.Now().UTC(),
 	}
 	r.mu.Lock()
 	st := r.getOrCreateAppLocked(appKey)
 	st.workers = append(st.workers, w)
 	r.mu.Unlock()
-	log.Printf("registered internal websocket for app=%q (remote=%s)", appKey, conn.RemoteAddr())
+	log.Printf("started internal websocket for app=%q (remote=%s)", appKey, remoteAddr)
 	return w
 }
 
 //-------------------------------------------------------------------
-// Function: unregister
+// Function: stop
 //-------------------------------------------------------------------
-func (r *TunnelRegistry) unregister(appKey string, target *WSWorkerConn) {
+func (r *TunnelStart) stop(appKey string, target *WSWorkerConn) {
 	r.mu.Lock()
 	st, ok := r.apps[appKey]
 	if ok {
@@ -361,13 +428,24 @@ func (r *TunnelRegistry) unregister(appKey string, target *WSWorkerConn) {
 	}
 	r.mu.Unlock()
 	target.close()
-	log.Printf("unregistered internal websocket for app=%q", appKey)
+	log.Printf("started internal websocket for app=%q", appKey)
+}
+
+//-------------------------------------------------------------------
+// Function: cleanupIdleApp
+//-------------------------------------------------------------------
+func (r *TunnelStart) cleanupIdleApp(appKey string, st *appState) {
+	r.mu.Lock()
+	if cur, ok := r.apps[appKey]; ok && cur == st && len(st.workers) == 0 && len(st.sem) == 0 {
+		delete(r.apps, appKey)
+	}
+	r.mu.Unlock()
 }
 
 //-------------------------------------------------------------------
 // Function: acquireAppSlot
 //-------------------------------------------------------------------
-func (r *TunnelRegistry) acquireAppSlot(ctx context.Context, appName string) (*appState, bool, error) {
+func (r *TunnelStart) acquireAppSlot(ctx context.Context, appName string) (*appState, bool, error) {
 	r.mu.Lock()
 	st, ok := r.apps[appName]
 	if !ok || len(st.workers) == 0 {
@@ -383,6 +461,10 @@ func (r *TunnelRegistry) acquireAppSlot(ctx context.Context, appName string) (*a
 	case <-ctx.Done():
 		return nil, false, ctx.Err()
 	default:
+		st.totalRequests.Add(1)
+		st.rejectedRequests.Add(1)
+		r.totalRequests.Add(1)
+		r.rejectedRequests.Add(1)
 		return nil, false, ErrTooManyInFlight
 	}
 }
@@ -390,7 +472,7 @@ func (r *TunnelRegistry) acquireAppSlot(ctx context.Context, appName string) (*a
 //-------------------------------------------------------------------
 // Function: pickWorker
 //-------------------------------------------------------------------
-func (r *TunnelRegistry) pickWorker(st *appState) (*WSWorkerConn, bool) {
+func (r *TunnelStart) pickWorker(st *appState) (*WSWorkerConn, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if len(st.workers) == 0 {
@@ -404,43 +486,77 @@ func (r *TunnelRegistry) pickWorker(st *appState) (*WSWorkerConn, bool) {
 //-------------------------------------------------------------------
 // Function: openStream
 //-------------------------------------------------------------------
-func (r *TunnelRegistry) openStream(appName string, meta TunnelRequestMeta, body []byte) (*PendingStream, func(), error) {
+func (r *TunnelStart) openStream(appName string, meta TunnelRequestMeta, body []byte) (*PendingStream, func(bool), error) {
 	st, hasWorkers, err := r.acquireAppSlot(context.Background(), appName)
 	if err != nil {
 		return nil, nil, err
 	}
 	if !hasWorkers {
-		return nil, nil, fmt.Errorf("no registered websocket for application %q", appName)
+		r.totalRequests.Add(1)
+		r.failedRequests.Add(1)
+		return nil, nil, fmt.Errorf("no started websocket for application %q", appName)
 	}
 
 	worker, ok := r.pickWorker(st)
 	if !ok {
 		<-st.sem
-		return nil, nil, fmt.Errorf("no registered websocket for application %q", appName)
+		r.cleanupIdleApp(appName, st)
+		st.totalRequests.Add(1)
+		st.failedRequests.Add(1)
+		r.totalRequests.Add(1)
+		r.failedRequests.Add(1)
+		return nil, nil, fmt.Errorf("no started websocket for application %q", appName)
+	}
+
+	startedAt := time.Now().UTC()
+	if meta.StartTS > 0 {
+		startedAt = time.Unix(0, meta.StartTS).UTC()
 	}
 
 	stream := &PendingStream{
 		// Buffer chunks so bursty upstream writes don't block the worker reader loop.
-		eventsCh: make(chan StreamEvent, 64),
+		eventsCh:   make(chan StreamEvent, 64),
+		reqID:      meta.ID,
+		appKey:     appName,
+		appName:    meta.AppName,
+		appID:      meta.AppID,
+		method:     meta.Method,
+		path:       meta.Path,
+		workerAddr: worker.remoteAddr,
+		startedAt:  startedAt,
 	}
+
+	st.totalRequests.Add(1)
+	r.totalRequests.Add(1)
 
 	sh := r.shardFor(meta.ID)
 	sh.mu.Lock()
 	sh.entries[meta.ID] = stream
 	sh.mu.Unlock()
 
-	cleanup := func() {
-		sh.mu.Lock()
-		delete(sh.entries, meta.ID)
-		if sh.lastChunkID == meta.ID {
-			sh.lastChunkID = ""
-		}
-		sh.mu.Unlock()
-		<-st.sem
+	var once sync.Once
+	cleanup := func(success bool) {
+		once.Do(func() {
+			sh.mu.Lock()
+			delete(sh.entries, meta.ID)
+			if sh.lastChunkID == meta.ID {
+				sh.lastChunkID = ""
+			}
+			sh.mu.Unlock()
+			<-st.sem
+			if success {
+				st.completedRequests.Add(1)
+				r.completedRequests.Add(1)
+			} else {
+				st.failedRequests.Add(1)
+				r.failedRequests.Add(1)
+			}
+			r.cleanupIdleApp(appName, st)
+		})
 	}
 
 	if err := worker.sendRequest(meta, body); err != nil {
-		cleanup()
+		cleanup(false)
 		return nil, nil, fmt.Errorf("failed sending request to websocket tunnel: %w", err)
 	}
 
@@ -448,9 +564,144 @@ func (r *TunnelRegistry) openStream(appName string, meta TunnelRequestMeta, body
 }
 
 //-------------------------------------------------------------------
+// Function: metricsSnapshot
+//-------------------------------------------------------------------
+func (r *TunnelStart) metricsSnapshot() MetricsSnapshot {
+	now := time.Now().UTC()
+
+	apps := make([]AppMetrics, 0)
+	appsRunning := 0
+	activeWorkers := 0
+
+	r.mu.RLock()
+	for appKey, st := range r.apps {
+		workerCount := len(st.workers)
+		inflightCount := len(st.sem)
+		if workerCount == 0 && inflightCount == 0 {
+			continue
+		}
+
+		status := "running"
+		if workerCount == 0 {
+			status = "draining"
+		} else {
+			appsRunning++
+		}
+		activeWorkers += workerCount
+
+		workers := make([]WorkerMetrics, 0, workerCount)
+		for _, w := range st.workers {
+			workers = append(workers, WorkerMetrics{
+				RemoteAddr:  w.remoteAddr,
+				ConnectedAt: w.connectedAt,
+			})
+		}
+
+		apps = append(apps, AppMetrics{
+			AppKey:               appKey,
+			AppName:              st.appName,
+			AppID:                st.appID,
+			Status:               status,
+			StartedAt:            st.startedAt,
+			ActiveWorkers:        workerCount,
+			Workers:              workers,
+			InFlightTransactions: inflightCount,
+			MaxInFlight:          cap(st.sem),
+			TotalRequests:        st.totalRequests.Load(),
+			CompletedRequests:    st.completedRequests.Load(),
+			FailedRequests:       st.failedRequests.Load(),
+			RejectedRequests:     st.rejectedRequests.Load(),
+		})
+	}
+	r.mu.RUnlock()
+
+	sort.Slice(apps, func(i, j int) bool {
+		return apps[i].AppKey < apps[j].AppKey
+	})
+
+	inflight := make([]InFlightTransactionMetrics, 0)
+	for i := range r.shards {
+		sh := &r.shards[i]
+		sh.mu.Lock()
+		for _, entry := range sh.entries {
+			durMs := now.Sub(entry.startedAt).Milliseconds()
+			if durMs < 0 {
+				durMs = 0
+			}
+			inflight = append(inflight, InFlightTransactionMetrics{
+				ID:         entry.reqID,
+				AppKey:     entry.appKey,
+				AppName:    entry.appName,
+				AppID:      entry.appID,
+				Method:     entry.method,
+				Path:       entry.path,
+				WorkerAddr: entry.workerAddr,
+				StartedAt:  entry.startedAt,
+				DurationMs: durMs,
+			})
+		}
+		sh.mu.Unlock()
+	}
+
+	sort.Slice(inflight, func(i, j int) bool {
+		if inflight[i].StartedAt.Equal(inflight[j].StartedAt) {
+			return inflight[i].ID < inflight[j].ID
+		}
+		return inflight[i].StartedAt.Before(inflight[j].StartedAt)
+	})
+
+	var memStats runtime.MemStats
+	runtime.ReadMemStats(&memStats)
+
+	uptime := now.Sub(r.startedAt).Seconds()
+	if uptime < 0 {
+		uptime = 0
+	}
+
+	return MetricsSnapshot{
+		Timestamp:     now,
+		StartedAt:     r.startedAt,
+		UptimeSeconds: uptime,
+		Summary: MetricsSummary{
+			ApplicationsRunning:  appsRunning,
+			ActiveWorkers:        activeWorkers,
+			InFlightTransactions: len(inflight),
+			TotalRequests:        r.totalRequests.Load(),
+			CompletedRequests:    r.completedRequests.Load(),
+			FailedRequests:       r.failedRequests.Load(),
+			RejectedRequests:     r.rejectedRequests.Load(),
+		},
+		Applications:         apps,
+		InFlightTransactions: inflight,
+		Runtime: RuntimeMetrics{
+			Goroutines:       runtime.NumGoroutine(),
+			MemoryAllocBytes: memStats.Alloc,
+			MemorySysBytes:   memStats.Sys,
+			NumGC:            memStats.NumGC,
+		},
+	}
+}
+
+//-------------------------------------------------------------------
+// Function: metricsHandler
+//-------------------------------------------------------------------
+func metricsHandler(reg *TunnelStart) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if websocket.IsWebSocketUpgrade(r) {
+			http.Error(w, "websockets are not supported on primary http/https ports", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(reg.metricsSnapshot())
+	}
+}
+
+//-------------------------------------------------------------------
 // Function: handleStreamTextFrame
 //-------------------------------------------------------------------
-func (r *TunnelRegistry) handleStreamTextFrame(frame TunnelStreamFrame) {
+func (r *TunnelStart) handleStreamTextFrame(frame TunnelStreamFrame) {
 	sh := r.shardFor(frame.ID)
 	sh.mu.Lock()
 	st, ok := sh.entries[frame.ID]
@@ -477,7 +728,7 @@ func (r *TunnelRegistry) handleStreamTextFrame(frame TunnelStreamFrame) {
 //-------------------------------------------------------------------
 // Function: handleStreamBinaryChunk
 //-------------------------------------------------------------------
-func (r *TunnelRegistry) handleStreamBinaryChunk(worker *WSWorkerConn, data []byte) {
+func (r *TunnelStart) handleStreamBinaryChunk(worker *WSWorkerConn, data []byte) {
 	for i := range r.shards {
 		sh := &r.shards[i]
 		sh.mu.Lock()
@@ -583,9 +834,9 @@ func buildAppKey(asAppName, asAppID string) string {
 }
 
 //-------------------------------------------------------------------
-// Function: registerHandler
+// Function: startHandler
 //-------------------------------------------------------------------
-func registerHandler(reg *TunnelRegistry) http.HandlerFunc {
+func startHandler(reg *TunnelStart) http.HandlerFunc {
 	upgrader := websocket.Upgrader{
 		ReadBufferSize:  8192,
 		WriteBufferSize: 8192,
@@ -615,8 +866,8 @@ func registerHandler(reg *TunnelRegistry) http.HandlerFunc {
 			return
 		}
 
-		worker := reg.register(appKey, appID, conn)
-		defer reg.unregister(appKey, worker)
+		worker := reg.start(appKey, appID, conn)
+		defer reg.stop(appKey, worker)
 
 		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
 		conn.SetPongHandler(func(string) error {
@@ -652,7 +903,7 @@ func registerHandler(reg *TunnelRegistry) http.HandlerFunc {
 //-------------------------------------------------------------------
 // Function: primaryPassThroughHandler
 //-------------------------------------------------------------------
-func primaryPassThroughHandler(reg *TunnelRegistry) http.HandlerFunc {
+func primaryPassThroughHandler(reg *TunnelStart) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		startTS := time.Now().UnixNano()
 
@@ -717,7 +968,10 @@ func primaryPassThroughHandler(reg *TunnelRegistry) http.HandlerFunc {
 			}
 			return
 		}
-		defer cleanup()
+		reqSucceeded := false
+		defer func() {
+			cleanup(reqSucceeded)
+		}()
 
 		rc := http.NewResponseController(w)
 		headersSent := false
@@ -760,8 +1014,12 @@ func primaryPassThroughHandler(reg *TunnelRegistry) http.HandlerFunc {
 					}
 
 				case "http_response_end":
-					if ev.frame.Error != "" && !headersSent {
-						http.Error(w, ev.frame.Error, http.StatusBadGateway)
+					if ev.frame.Error != "" {
+						if !headersSent {
+							http.Error(w, ev.frame.Error, http.StatusBadGateway)
+						}
+					} else {
+						reqSucceeded = true
 					}
 					_ = rc.Flush()
 					return

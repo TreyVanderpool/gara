@@ -55,17 +55,23 @@ tunnel:
 
 	rti := InitializeGARA()
 
-	if !rti.StartHTTPSServer || rti.HTTPSServerPort != 8443 {
-		t.Fatalf("unexpected HTTPS RTI fields: active=%v port=%d", rti.StartHTTPSServer, rti.HTTPSServerPort)
+	if !rti.Config.HTTPS.Active || rti.Config.HTTPS.Port != 8443 {
+		t.Fatalf("unexpected HTTPS config fields: active=%v port=%d", rti.Config.HTTPS.Active, rti.Config.HTTPS.Port)
 	}
-	if rti.ServerCertificate != "/data/certs/fullchain.pem" || rti.ServerPrivateKey != "/data/certs/privkey.pem" {
-		t.Fatalf("unexpected cert/key: cert=%q key=%q", rti.ServerCertificate, rti.ServerPrivateKey)
+	if rti.Config.HTTPS.CertFile != "/data/certs/fullchain.pem" || rti.Config.HTTPS.KeyFile != "/data/certs/privkey.pem" {
+		t.Fatalf("unexpected cert/key: cert=%q key=%q", rti.Config.HTTPS.CertFile, rti.Config.HTTPS.KeyFile)
 	}
-	if !rti.StartHTTPServer || rti.HTTPServerPort != 8080 {
-		t.Fatalf("unexpected HTTP RTI fields: active=%v port=%d", rti.StartHTTPServer, rti.HTTPServerPort)
+	if !rti.Config.HTTP.Active || rti.Config.HTTP.Port != 8080 {
+		t.Fatalf("unexpected HTTP config fields: active=%v port=%d", rti.Config.HTTP.Active, rti.Config.HTTP.Port)
 	}
-	if rti.InternalWSPort != 9090 {
-		t.Fatalf("unexpected InternalWSPort: %d", rti.InternalWSPort)
+	if rti.Config.Tunnel.InternalWSPort != 9090 {
+		t.Fatalf("unexpected InternalWSPort: %d", rti.Config.Tunnel.InternalWSPort)
+	}
+	if rti.Config.HTTPS.MetricsEnabled || rti.Config.HTTP.MetricsEnabled {
+		t.Fatalf("expected metrics-enabled to default to false, got https=%v http=%v", rti.Config.HTTPS.MetricsEnabled, rti.Config.HTTP.MetricsEnabled)
+	}
+	if rti.Config.HTTPS.MetricsPath != defaultMetricsPath || rti.Config.HTTP.MetricsPath != defaultMetricsPath {
+		t.Fatalf("expected metrics-path to default to %q, got https=%q http=%q", defaultMetricsPath, rti.Config.HTTPS.MetricsPath, rti.Config.HTTP.MetricsPath)
 	}
 
 	if rti.Config.HTTPS.HeaderTimeout != 5*time.Second ||
@@ -117,14 +123,14 @@ tunnel:
 
 	rti := InitializeGARA()
 
-	if rti.StartHTTPSServer {
-		t.Fatalf("expected StartHTTPSServer=false")
+	if rti.Config.HTTPS.Active {
+		t.Fatalf("expected HTTPS.Active=false")
 	}
-	if !rti.StartHTTPServer || rti.HTTPServerPort != 8081 {
-		t.Fatalf("unexpected HTTP config: active=%v port=%d", rti.StartHTTPServer, rti.HTTPServerPort)
+	if !rti.Config.HTTP.Active || rti.Config.HTTP.Port != 8081 {
+		t.Fatalf("unexpected HTTP config: active=%v port=%d", rti.Config.HTTP.Active, rti.Config.HTTP.Port)
 	}
-	if rti.InternalWSPort != 9091 {
-		t.Fatalf("expected InternalWSPort=9091, got %d", rti.InternalWSPort)
+	if rti.Config.Tunnel.InternalWSPort != 9091 {
+		t.Fatalf("expected InternalWSPort=9091, got %d", rti.Config.Tunnel.InternalWSPort)
 	}
 }
 
@@ -167,8 +173,8 @@ tunnel:
 
 	rti := InitializeGARA()
 
-	if rti.HTTPServerPort != 8082 || rti.InternalWSPort != 9092 {
-		t.Fatalf("expected flag config ports (8082, 9092), got (%d, %d)", rti.HTTPServerPort, rti.InternalWSPort)
+	if rti.Config.HTTP.Port != 8082 || rti.Config.Tunnel.InternalWSPort != 9092 {
+		t.Fatalf("expected flag config ports (8082, 9092), got (%d, %d)", rti.Config.HTTP.Port, rti.Config.Tunnel.InternalWSPort)
 	}
 }
 
@@ -192,4 +198,164 @@ func TestInitializeGARAMissingConfig(t *testing.T) {
 	}()
 
 	InitializeGARA()
+}
+
+func TestInitializeGARAMetricsEnabledFromYAML(t *testing.T) {
+	yamlContent := `https:
+  active: true
+  port: 8443
+  cert-file: "/data/certs/fullchain.pem"
+  key-file: "/data/certs/privkey.pem"
+  metrics-enabled: true
+  metrics-path: "/custom_https_metrics"
+http:
+  active: true
+  port: 8080
+  metrics-enabled: false
+  metrics-path: "/custom_http_metrics"
+tunnel:
+  internal-ws-port: 9090
+`
+	cfgPath := filepath.Join(t.TempDir(), "gara_metrics.yaml")
+	if err := os.WriteFile(cfgPath, []byte(yamlContent), 0o600); err != nil {
+		t.Fatalf("failed writing temp config: %v", err)
+	}
+
+	origArgs := os.Args
+	origCommandLine := flag.CommandLine
+	defer func() {
+		os.Args = origArgs
+		flag.CommandLine = origCommandLine
+	}()
+
+	flag.CommandLine = flag.NewFlagSet("gara", flag.ContinueOnError)
+	os.Args = []string{"gara", "-config", cfgPath}
+
+	rti := InitializeGARA()
+
+	if !rti.Config.HTTPS.MetricsEnabled {
+		t.Fatalf("expected HTTPS.MetricsEnabled=true")
+	}
+	if rti.Config.HTTPS.MetricsPath != "/custom_https_metrics" {
+		t.Fatalf("expected HTTPS.MetricsPath=%q, got %q", "/custom_https_metrics", rti.Config.HTTPS.MetricsPath)
+	}
+	if rti.Config.HTTP.MetricsEnabled {
+		t.Fatalf("expected HTTP.MetricsEnabled=false")
+	}
+	if rti.Config.HTTP.MetricsPath != "/custom_http_metrics" {
+		t.Fatalf("expected HTTP.MetricsPath=%q, got %q", "/custom_http_metrics", rti.Config.HTTP.MetricsPath)
+	}
+}
+
+func TestInitializeGARAMetricsEnabledEmptyPathPanics(t *testing.T) {
+	yamlContent := `http:
+  active: true
+  port: 8080
+  metrics-enabled: true
+  metrics-path: ""
+tunnel:
+  internal-ws-port: 9090
+`
+	cfgPath := filepath.Join(t.TempDir(), "gara_empty_metrics_path.yaml")
+	if err := os.WriteFile(cfgPath, []byte(yamlContent), 0o600); err != nil {
+		t.Fatalf("failed writing temp config: %v", err)
+	}
+
+	origArgs := os.Args
+	origCommandLine := flag.CommandLine
+	defer func() {
+		os.Args = origArgs
+		flag.CommandLine = origCommandLine
+	}()
+
+	flag.CommandLine = flag.NewFlagSet("gara", flag.ContinueOnError)
+	os.Args = []string{"gara", "-config", cfgPath}
+
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatalf("expected panic when metrics-enabled is true and metrics-path is empty")
+		}
+	}()
+
+	InitializeGARA()
+}
+
+func TestInitializeGARAGitHubTokenAndDeployConfigFromYAML(t *testing.T) {
+	t.Setenv(envGitHubToken, "")
+
+	yamlContent := `http:
+  active: true
+  port: 8080
+tunnel:
+  internal-ws-port: 9090
+github:
+  token: "ghp_from_yaml_123"
+deploy:
+  apps-path: "/data/apps"
+  path: "/__deploy"
+`
+	cfgPath := filepath.Join(t.TempDir(), "gara_deploy.yaml")
+	if err := os.WriteFile(cfgPath, []byte(yamlContent), 0o600); err != nil {
+		t.Fatalf("failed writing temp config: %v", err)
+	}
+
+	origArgs := os.Args
+	origCommandLine := flag.CommandLine
+	defer func() {
+		os.Args = origArgs
+		flag.CommandLine = origCommandLine
+	}()
+
+	flag.CommandLine = flag.NewFlagSet("gara", flag.ContinueOnError)
+	os.Args = []string{"gara", "-config", cfgPath}
+
+	rti := InitializeGARA()
+
+	if rti.Config.GitHub.Token != "ghp_from_yaml_123" {
+		t.Fatalf("expected GitHub.Token from YAML, got %q", rti.Config.GitHub.Token)
+	}
+	if rti.Config.Deploy.AppsPath != "/data/apps" {
+		t.Fatalf("expected Deploy.AppsPath=%q, got %q", "/data/apps", rti.Config.Deploy.AppsPath)
+	}
+	if rti.Config.Deploy.Path != "/__deploy" {
+		t.Fatalf("expected Deploy.Path=%q, got %q", "/__deploy", rti.Config.Deploy.Path)
+	}
+}
+
+func TestInitializeGARAGitHubTokenEnvOverridesYAML(t *testing.T) {
+	t.Setenv(envGitHubToken, "ghp_from_env_999")
+
+	yamlContent := `http:
+  active: true
+  port: 8080
+tunnel:
+  internal-ws-port: 9090
+github:
+  token: "ghp_from_yaml_123"
+deploy:
+  apps-path: "/data/apps"
+`
+	cfgPath := filepath.Join(t.TempDir(), "gara_token_env.yaml")
+	if err := os.WriteFile(cfgPath, []byte(yamlContent), 0o600); err != nil {
+		t.Fatalf("failed writing temp config: %v", err)
+	}
+
+	origArgs := os.Args
+	origCommandLine := flag.CommandLine
+	defer func() {
+		os.Args = origArgs
+		flag.CommandLine = origCommandLine
+	}()
+
+	flag.CommandLine = flag.NewFlagSet("gara", flag.ContinueOnError)
+	os.Args = []string{"gara", "-config", cfgPath}
+
+	rti := InitializeGARA()
+
+	if rti.Config.GitHub.Token != "ghp_from_env_999" {
+		t.Fatalf("expected GITHUB_TOKEN env var to override YAML, got %q", rti.Config.GitHub.Token)
+	}
+	if rti.Config.Deploy.Path != defaultDeployPath {
+		t.Fatalf("expected default Deploy.Path=%q, got %q", defaultDeployPath, rti.Config.Deploy.Path)
+	}
 }
