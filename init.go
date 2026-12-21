@@ -11,10 +11,16 @@ import (
 )
 
 const (
-	envConfigFile      = "GARA_CONFIG"
-	envGitHubToken     = "GITHUB_TOKEN"
-	defaultMetricsPath = "/__metrics"
-	defaultDeployPath  = "/__deploy"
+	envConfigFile               = "GARA_CONFIG"
+	envGitHubToken              = "GITHUB_TOKEN"
+	envClusterToken             = "GARA_CLUSTER_TOKEN"
+	defaultMetricsPath          = "/__metrics"
+	defaultDeployPath           = "/__deploy"
+	defaultClusterPort          = 11807
+	defaultClusterWSPath        = "/__cluster/ws"
+	defaultClusterStatusPath    = "/__cluster"
+	defaultClusterDiscoveryPort = 11808
+	defaultClusterDiscoveryAddr = "255.255.255.255"
 )
 
 func defaultGARAConfig() GARAConfig {
@@ -48,6 +54,24 @@ func defaultGARAConfig() GARAConfig {
 		Deploy: DeployConfig{
 			Path: defaultDeployPath,
 		},
+		Cluster: ClusterConfig{
+			Enabled:           false,
+			Port:              defaultClusterPort,
+			WSPath:            defaultClusterWSPath,
+			StatusPath:        defaultClusterStatusPath,
+			DiscoveryEnabled:  true,
+			DiscoveryPort:     defaultClusterDiscoveryPort,
+			DiscoveryAddr:     defaultClusterDiscoveryAddr,
+			DiscoveryInterval: 5 * time.Second,
+			HeartbeatInterval: 10 * time.Second,
+			PeerTimeout:         30 * time.Second,
+			ReconnectInterval:   3 * time.Second,
+			RegistrationTimeout: 3 * time.Second,
+			ReadTimeout:         10 * time.Second,
+			WriteTimeout:      10 * time.Second,
+			IdleTimeout:       120 * time.Second,
+		},
+		Dispatch: defaultDispatchConfig(),
 	}
 }
 
@@ -92,6 +116,25 @@ func InitializeGARA() *RTI {
 	lcConfig.Deploy.AppsPath = strings.TrimSpace( lcConfig.Deploy.AppsPath )
 	lcConfig.Deploy.Path = strings.TrimSpace( lcConfig.Deploy.Path )
 
+	lcConfig.Cluster.NodeID = strings.TrimSpace( lcConfig.Cluster.NodeID )
+	lcConfig.Cluster.AdvertiseAddr = strings.TrimSpace( lcConfig.Cluster.AdvertiseAddr )
+	lcConfig.Cluster.WSPath = strings.TrimSpace( lcConfig.Cluster.WSPath )
+	lcConfig.Cluster.StatusPath = strings.TrimSpace( lcConfig.Cluster.StatusPath )
+	lcConfig.Cluster.AuthToken = strings.TrimSpace( lcConfig.Cluster.AuthToken )
+	if lsClusterToken := strings.TrimSpace( os.Getenv( envClusterToken ) ); lsClusterToken != "" {
+		lcConfig.Cluster.AuthToken = lsClusterToken
+	}
+	lcConfig.Cluster.DiscoveryAddr = strings.TrimSpace( lcConfig.Cluster.DiscoveryAddr )
+	if len( lcConfig.Cluster.Peers ) > 0 {
+		laPeers := make( []string, 0, len( lcConfig.Cluster.Peers ) )
+		for _, lsPeer := range lcConfig.Cluster.Peers {
+			if lsTrimmed := strings.TrimSpace( lsPeer ); lsTrimmed != "" {
+				laPeers = append( laPeers, lsTrimmed )
+			}
+		}
+		lcConfig.Cluster.Peers = laPeers
+	}
+
 	if lcConfig.Deploy.AppsPath != "" && strings.Trim( lcConfig.Deploy.Path, "/" ) == "" {
 		panic( "Deploy apps-path is configured but deploy.path is empty" )
 	}
@@ -132,6 +175,65 @@ func InitializeGARA() *RTI {
 	if lcConfig.Tunnel.ReadTimeout < 0 || lcConfig.Tunnel.WriteTimeout < 0 || lcConfig.Tunnel.IdleTimeout < 0 {
 		panic( "Invalid tunnel timeout configuration: timeouts must be non-negative" )
 	}
+
+	if lcConfig.Cluster.Enabled {
+		if lcConfig.Cluster.Port < 1 || lcConfig.Cluster.Port > 65535 {
+			panic( "Invalid cluster server port: " + fmt.Sprint( lcConfig.Cluster.Port ) )
+		}
+		if lcConfig.Cluster.Port == lcConfig.Tunnel.InternalWSPort {
+			panic( "Invalid cluster server port: collides with tunnel.internal-ws-port" )
+		}
+		if lcConfig.HTTP.Active && lcConfig.Cluster.Port == lcConfig.HTTP.Port {
+			panic( "Invalid cluster server port: collides with http.port" )
+		}
+		if lcConfig.HTTPS.Active && lcConfig.Cluster.Port == lcConfig.HTTPS.Port {
+			panic( "Invalid cluster server port: collides with https.port" )
+		}
+		if strings.Trim( lcConfig.Cluster.WSPath, "/" ) == "" {
+			panic( "Cluster is enabled but cluster.ws-path is empty" )
+		}
+		if strings.Trim( lcConfig.Cluster.StatusPath, "/" ) == "" {
+			panic( "Cluster is enabled but cluster.status-path is empty" )
+		}
+		if lcConfig.Cluster.DiscoveryEnabled {
+			if lcConfig.Cluster.DiscoveryPort < 1 || lcConfig.Cluster.DiscoveryPort > 65535 {
+				panic( "Invalid cluster discovery port: " + fmt.Sprint( lcConfig.Cluster.DiscoveryPort ) )
+			}
+			if lcConfig.Cluster.DiscoveryAddr == "" {
+				panic( "Cluster discovery is enabled but cluster.discovery-addr is empty" )
+			}
+			if lcConfig.Cluster.DiscoveryInterval <= 0 {
+				panic( "Invalid cluster discovery-interval: must be positive" )
+			}
+		}
+		if lcConfig.Cluster.HeartbeatInterval <= 0 {
+			panic( "Invalid cluster heartbeat-interval: must be positive" )
+		}
+		if lcConfig.Cluster.PeerTimeout <= 0 {
+			panic( "Invalid cluster peer-timeout: must be positive" )
+		}
+		if lcConfig.Cluster.PeerTimeout <= lcConfig.Cluster.HeartbeatInterval {
+			panic( "Invalid cluster peer-timeout: must be greater than heartbeat-interval" )
+		}
+		if lcConfig.Cluster.ReconnectInterval <= 0 {
+			panic( "Invalid cluster reconnect-interval: must be positive" )
+		}
+		if lcConfig.Cluster.RegistrationTimeout < 0 {
+			panic( "Invalid cluster registration-timeout: must be non-negative" )
+		}
+		if lcConfig.Cluster.ReadTimeout < 0 || lcConfig.Cluster.WriteTimeout < 0 || lcConfig.Cluster.IdleTimeout < 0 {
+			panic( "Invalid cluster timeout configuration: timeouts must be non-negative" )
+		}
+	}
+
+	if len( lcConfig.Dispatch.Groups ) == 0 {
+		panic( "dispatch.groups must not be empty and must include a \"normal\" group" )
+	}
+	lcNormDispatch, err := ValidateAndNormalizeDispatchConfig( lcConfig.Dispatch )
+	if err != nil {
+		panic( "Invalid dispatch configuration: " + err.Error() )
+	}
+	lcConfig.Dispatch = lcNormDispatch
 
 	lcRTI := &RTI{
 		Config:            lcConfig,

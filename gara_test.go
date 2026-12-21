@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -584,4 +585,224 @@ func TestMetricsHandlerReportsRunningAppsAndInFlightTransactions(t *testing.T) {
 	if afterSnap.Summary.ApplicationsRunning != 1 || len(afterSnap.Applications) != 1 || afterSnap.Applications[0].AppKey != "billing:"+uuid1 {
 		t.Fatalf("expected only billing running after search disconnect, got summary=%+v apps=%+v", afterSnap.Summary, afterSnap.Applications)
 	}
+}
+
+func TestTunnelStartDisconnectAppAndIdempotentClose(t *testing.T) {
+	// Nil receiver and empty app name are safe no-ops.
+	var nilReg *TunnelStart
+	if got := nilReg.DisconnectApp("billing"); got != 0 {
+		t.Fatalf("nil TunnelStart.DisconnectApp returned %d, want 0", got)
+	}
+
+	reg := NewTunnelStart(512, nil)
+	if got := reg.DisconnectApp(""); got != 0 {
+		t.Fatalf("empty app DisconnectApp returned %d, want 0", got)
+	}
+	if got := reg.DisconnectApp("   "); got != 0 {
+		t.Fatalf("whitespace app DisconnectApp returned %d, want 0", got)
+	}
+
+	wsMux := http.NewServeMux()
+	wsMux.HandleFunc("GET /__start/{application_name}", startHandler(reg))
+	wsServer := httptest.NewServer(wsMux)
+	defer wsServer.Close()
+
+	httpServer := httptest.NewServer(newPrimaryMux(reg, "", false, defaultMetricsPath, nil, ""))
+	defer httpServer.Close()
+
+	dialTrackedWorker := func(appName, appID, replyBody string) (*websocket.Conn, <-chan struct{}) {
+		t.Helper()
+		wsURL := "ws" + strings.TrimPrefix(wsServer.URL, "http") + "/__start/" + appName
+		hdr := http.Header{}
+		if appID != "" {
+			hdr.Set("app_id", appID)
+		}
+		conn, resp, err := websocket.DefaultDialer.Dial(wsURL, hdr)
+		if err != nil {
+			status := 0
+			if resp != nil {
+				status = resp.StatusCode
+			}
+			t.Fatalf("ws dial %s (%s) failed (status=%d): %v", appName, appID, status, err)
+		}
+		closedCh := make(chan struct{})
+		go func() {
+			defer close(closedCh)
+			for {
+				msgType, data, err := conn.ReadMessage()
+				if err != nil {
+					return
+				}
+				if msgType != websocket.TextMessage {
+					continue
+				}
+				var meta TunnelRequestMeta
+				if err := json.Unmarshal(data, &meta); err != nil {
+					continue
+				}
+				if meta.HasBody {
+					_, _, _ = conn.ReadMessage()
+				}
+				_ = conn.WriteJSON(TunnelStreamFrame{
+					Type:   "http_response_start",
+					ID:     meta.ID,
+					Status: http.StatusOK,
+				})
+				_ = conn.WriteJSON(TunnelStreamFrame{
+					Type:    "http_response_chunk",
+					ID:      meta.ID,
+					HasBody: true,
+				})
+				_ = conn.WriteMessage(websocket.BinaryMessage, []byte(replyBody))
+				_ = conn.WriteJSON(TunnelStreamFrame{
+					Type: "http_response_end",
+					ID:   meta.ID,
+				})
+			}
+		}()
+		t.Cleanup(func() { _ = conn.Close() })
+		return conn, closedCh
+	}
+
+	uuid1 := "11111111-1111-1111-1111-111111111111"
+	uuid2 := "22222222-2222-2222-2222-222222222222"
+
+	_, billingBaseClosed1 := dialTrackedWorker("billing", "", "billing-base-1")
+	_, billingBaseClosed2 := dialTrackedWorker("billing", "", "billing-base-2")
+	_, billingUUID1Closed := dialTrackedWorker("billing", uuid1, "billing-u1")
+	_, billingUUID2Closed := dialTrackedWorker("billing", uuid2, "billing-u2")
+	_, searchBaseClosed := dialTrackedWorker("search", "", "search-base")
+	_, searchUUID1Closed := dialTrackedWorker("search", uuid1, "search-u1")
+
+	// Wait for all 6 workers across 5 app keys to register.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		reg.mu.RLock()
+		bBase := reg.apps["billing"]
+		bU1 := reg.apps["billing:"+uuid1]
+		bU2 := reg.apps["billing:"+uuid2]
+		sBase := reg.apps["search"]
+		sU1 := reg.apps["search:"+uuid1]
+		ready := bBase != nil && len(bBase.workers) == 2 &&
+			bU1 != nil && len(bU1.workers) == 1 &&
+			bU2 != nil && len(bU2.workers) == 1 &&
+			sBase != nil && len(sBase.workers) == 1 &&
+			sU1 != nil && len(sU1.workers) == 1
+		reg.mu.RUnlock()
+		if ready {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Capture a reference to a real WSWorkerConn before disconnecting to verify idempotent close().
+	reg.mu.RLock()
+	var sampleWorker *WSWorkerConn
+	if st, ok := reg.apps["billing"]; ok && len(st.workers) > 0 {
+		sampleWorker = st.workers[0]
+	}
+	reg.mu.RUnlock()
+	if sampleWorker == nil {
+		t.Fatal("expected billing worker to be registered")
+	}
+
+	// Disconnect "billing": must close base (2) + uuid1 (1) + uuid2 (1) = 4 workers.
+	disconnected := reg.DisconnectApp("billing")
+	if disconnected != 4 {
+		t.Fatalf("DisconnectApp(billing) = %d, want 4", disconnected)
+	}
+
+	// Calling DisconnectApp again for "billing" returns 0.
+	if second := reg.DisconnectApp("billing"); second != 0 {
+		t.Fatalf("second DisconnectApp(billing) = %d, want 0", second)
+	}
+
+	// Verify all 4 billing client connections observe closure promptly.
+	for name, ch := range map[string]<-chan struct{}{
+		"billing-base-1": billingBaseClosed1,
+		"billing-base-2": billingBaseClosed2,
+		"billing-uuid1":  billingUUID1Closed,
+		"billing-uuid2":  billingUUID2Closed,
+	} {
+		select {
+		case <-ch:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for %s worker connection to close", name)
+		}
+	}
+
+	// Verify idle billing app entries were cleaned up and search entries remain intact.
+	reg.mu.RLock()
+	_, hasBillingBase := reg.apps["billing"]
+	_, hasBillingU1 := reg.apps["billing:"+uuid1]
+	_, hasBillingU2 := reg.apps["billing:"+uuid2]
+	searchBaseState := reg.apps["search"]
+	searchU1State := reg.apps["search:"+uuid1]
+	reg.mu.RUnlock()
+
+	if hasBillingBase || hasBillingU1 || hasBillingU2 {
+		t.Fatalf("expected all billing app entries to be cleaned up, got base=%v u1=%v u2=%v",
+			hasBillingBase, hasBillingU1, hasBillingU2)
+	}
+	if searchBaseState == nil || len(searchBaseState.workers) != 1 || searchU1State == nil || len(searchU1State.workers) != 1 {
+		t.Fatalf("expected search workers to remain unaffected after DisconnectApp(billing)")
+	}
+
+	select {
+	case <-searchBaseClosed:
+		t.Fatal("search base worker was unexpectedly closed")
+	case <-searchUUID1Closed:
+		t.Fatal("search uuid1 worker was unexpectedly closed")
+	default:
+	}
+
+	// Verify search and search:<uuid1> still serve HTTP requests cleanly.
+	respSearch, err := http.Get(httpServer.URL + "/search/query")
+	if err != nil {
+		t.Fatalf("GET /search/query failed: %v", err)
+	}
+	bodySearch, _ := io.ReadAll(respSearch.Body)
+	respSearch.Body.Close()
+	if respSearch.StatusCode != http.StatusOK || string(bodySearch) != "search-base" {
+		t.Fatalf("unexpected /search/query response: status=%d body=%q", respSearch.StatusCode, string(bodySearch))
+	}
+
+	reqSearchU1, _ := http.NewRequest(http.MethodGet, httpServer.URL+"/search/query", nil)
+	reqSearchU1.Header.Set("app_id", uuid1)
+	respSearchU1, err := http.DefaultClient.Do(reqSearchU1)
+	if err != nil {
+		t.Fatalf("GET /search/query with app_id failed: %v", err)
+	}
+	bodySearchU1, _ := io.ReadAll(respSearchU1.Body)
+	respSearchU1.Body.Close()
+	if respSearchU1.StatusCode != http.StatusOK || string(bodySearchU1) != "search-u1" {
+		t.Fatalf("unexpected /search/query (uuid1) response: status=%d body=%q", respSearchU1.StatusCode, string(bodySearchU1))
+	}
+
+	// Verify billing now returns 502 Bad Gateway.
+	respBilling, err := http.Get(httpServer.URL + "/billing/invoices")
+	if err != nil {
+		t.Fatalf("GET /billing/invoices failed: %v", err)
+	}
+	respBilling.Body.Close()
+	if respBilling.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 for disconnected billing app, got %d", respBilling.StatusCode)
+	}
+
+	// Verify WSWorkerConn.close() is safe and idempotent across repeated & concurrent calls,
+	// as well as nil and zero-value receivers.
+	var nilWorker *WSWorkerConn
+	nilWorker.close()
+	(&WSWorkerConn{}).close()
+
+	var closeWG sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		closeWG.Add(1)
+		go func() {
+			defer closeWG.Done()
+			sampleWorker.close()
+			sampleWorker.close()
+		}()
+	}
+	closeWG.Wait()
 }

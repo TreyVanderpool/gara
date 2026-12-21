@@ -15,6 +15,8 @@ GARA is a Go HTTP/HTTPS gateway service that accepts incoming HTTP/HTTPS request
 - **Streaming Responses**: Streams response headers and binary body chunks from WebSocket workers back to HTTP/HTTPS clients with immediate flushing.
 - **Optional Health & Runtime Metrics Endpoints**: Configurable `health-path` endpoint and optional runtime metrics JSON endpoint (configurable via `metrics-enabled` and `metrics-path`, defaulting to `/__metrics`) reporting running applications, active workers, live in-flight transactions, request counters, and Go runtime stats.
 - **GitHub Application Deployment (`/__deploy`) & Auto-Start**: Pulls GitHub repositories by version/tag or `"latest"` via `github_go_lib` (supporting `GITHUB_TOKEN` from environment variable or YAML config), evaluates the project type (Go, Java, JavaScript/TypeScript, Python), installs/builds required libraries, dynamically generates a managed startup script (`start.ps1` on Windows, `start.sh` on Linux/macOS — ignoring any startup script in the GitHub repo), stores metadata in `app_info.json` under `deploy.apps-path`, and automatically runs generated startup scripts on GARA startup.
+- **Multi-Node Cluster Discovery & Persistent WebSocket Mesh**: Optional multi-node clustering (`cluster.enabled: true`) with UDP LAN broadcast discovery, optional static YAML peer list, handshake peer gossip, dedicated inter-node WebSocket port (`11807`), optional shared-secret authentication (`GARA_CLUSTER_TOKEN` / `cluster.auth-token`, HMAC-SHA256 on UDP packets and constant-time header check on WebSocket upgrades), automatic reconnection with exponential backoff, HTTP/HTTPS availability broadcasts, periodic heartbeats with RTT tracking, graceful `node_bye` disconnect, and cluster peer visibility via `/__cluster` and `/__metrics`.
+- **Dispatching Groups & Group-Aware Multi-Node Routing**: Define isolated workload dispatching groups in YAML (`dispatch.groups` sized by `percent` or fixed node `count`, with a mandatory `"normal"` default group) and map applications (`dispatch.apps`) to groups behind an extensible `DispatchConfigProvider` interface. The deterministic lowest-`NodeID` coordinator assigns active nodes to one or more groups and broadcasts assignments over the cluster WebSocket mesh; incoming HTTP/HTTPS requests are served locally when the receiving node belongs to the application's group, or transparently proxied and streamed in real time over the inter-node WebSocket mesh to a peer node in that group.
 - **Graceful Shutdown**: Handles `SIGINT` and `SIGTERM` with a 10-second graceful shutdown timeout across all servers.
 
 ---
@@ -90,6 +92,46 @@ deploy:
   apps-path: "/data/apps"
   # Configurable HTTP/HTTPS endpoint path for deployments (defaults to "/__deploy").
   path: "/__deploy"
+
+cluster:
+  enabled: false
+  # Optional unique node identifier; auto-generated if omitted.
+  node-id: ""
+  # Dedicated inter-node WebSocket port (must not collide with HTTP, HTTPS, or tunnel ports).
+  port: 11807
+  # Optional host:port advertised to peer nodes; auto-resolved if empty.
+  advertise-addr: ""
+  ws-path: "/__cluster/ws"
+  status-path: "/__cluster"
+  # Optional shared secret for cluster auth (GARA_CLUSTER_TOKEN env var takes precedence).
+  auth-token: ""
+  # Optional static seed peers (host:port or ws://host:port/path).
+  peers: []
+  # UDP LAN broadcast discovery settings.
+  discovery-enabled: true
+  discovery-port: 11808
+  discovery-addr: "255.255.255.255"
+  discovery-interval: 5s
+  heartbeat-interval: 10s
+  peer-timeout: 30s
+  reconnect-interval: 3s
+  read-timeout: 10s
+  write-timeout: 10s
+  idle-timeout: 120s
+
+dispatch:
+  # Dispatching groups define workload partitions across cluster nodes.
+  # Each group specifies EITHER percent (1-100) OR count (>= 1).
+  # A "normal" group is always required; unmapped applications default to "normal".
+  groups:
+    - name: "heavy"
+      count: 1
+    - name: "normal"
+      percent: 75
+  # Optional mapping of application names to dispatching groups.
+  apps:
+    video_encoder: "heavy"
+    billing: "normal"
 ```
 
 ### Configuration Reference
@@ -147,6 +189,39 @@ deploy:
 | --- | --- | --- | --- |
 | `apps-path` | `string` | `""` | Local directory where deployed applications and their `app_info.json` metadata are stored. When configured, enables the deploy endpoint and auto-starts installed apps at startup. |
 | `path` | `string` | `"/__deploy"` | Configurable GET/POST endpoint path for listing and deploying applications. |
+
+#### `cluster`
+
+| Property | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | `bool` | `false` | Enable/disable multi-node cluster discovery and persistent inter-node WebSocket mesh. |
+| `node-id` | `string` | `""` | Optional unique node identifier. Auto-generated (`<hostname>-<random_hex>`) when omitted. |
+| `port` | `int` | `11807` | Dedicated TCP port for the cluster WebSocket server (`1`–`65535`). Must not collide with `tunnel.internal-ws-port` or active `http.port`/`https.port`. |
+| `advertise-addr` | `string` | `""` | Optional `host:port` advertised to peers. Auto-resolved from the bound address/local IP when omitted. |
+| `ws-path` | `string` | `"/__cluster/ws"` | WebSocket route path on the dedicated cluster port. |
+| `status-path` | `string` | `"/__cluster"` | GET HTTP/HTTPS endpoint path exposing live cluster peer status JSON. |
+| `auth-token` | `string` | `""` | Optional shared cluster secret. Overridden by the `GARA_CLUSTER_TOKEN` environment variable when set. Verified via constant-time comparison on `X-Gara-Cluster-Token` WebSocket headers and HMAC-SHA256 (`auth_mac`) on UDP discovery datagrams (plaintext secret is never transmitted over UDP). |
+| `peers` | `[]string` | `[]` | Optional static peer addresses (`host:port` or `ws://host:port/path`). |
+| `discovery-enabled` | `bool` | `true` | Enable/disable UDP LAN broadcast discovery. |
+| `discovery-port` | `int` | `11808` | UDP port used for LAN broadcast announcements and listening (`1`–`65535`). |
+| `discovery-addr` | `string` | `"255.255.255.255"` | UDP destination broadcast/multicast address for announcements. |
+| `discovery-interval` | `duration` | `5s` | Interval between UDP discovery announcements. |
+| `heartbeat-interval` | `duration` | `10s` | Interval between `node_heartbeat` frames and WebSocket Ping keepalives. |
+| `peer-timeout` | `duration` | `30s` | Read deadline for peer liveness (must be greater than `heartbeat-interval`). |
+| `reconnect-interval` | `duration` | `3s` | Initial reconnect delay for known peers (exponential backoff capped at `30s`). |
+| `read-timeout` | `duration` | `10s` | Read/header timeout for the dedicated cluster WebSocket HTTP server. |
+| `write-timeout` | `duration` | `10s` | Write timeout for cluster WebSocket frames. |
+| `idle-timeout` | `duration` | `120s` | Idle timeout for the dedicated cluster WebSocket HTTP server. |
+
+#### `dispatch`
+
+| Property | Type | Default | Description |
+| --- | --- | --- | --- |
+| `groups` | `[]object` | `[{name: "normal", percent: 100}]` | Ordered list of dispatching groups. Must not be empty if explicitly specified, and **must include a `"normal"` group**. Group names must be unique and non-empty. |
+| `groups[].name` | `string` | — | Unique dispatching group name (e.g., `"normal"`, `"heavy"`, `"batch"`). |
+| `groups[].percent` | `int` | `0` | Percentage of active cluster nodes assigned to this group (`1`–`100`, rounded up with `ceil` and clamped to `[1, active_nodes]`). Mutually exclusive with `count`. |
+| `groups[].count` | `int` | `0` | Fixed number of active cluster nodes assigned to this group (`>= 1`, clamped to active node count). Mutually exclusive with `percent`. |
+| `apps` | `map[string]string` | `{}` | Optional mapping of `<application_name>` to a dispatching group name defined in `dispatch.groups`. Any application not listed defaults to `"normal"`. |
 
 ---
 
@@ -315,6 +390,7 @@ Example response:
       "app_key": "billing:11111111-1111-1111-1111-111111111111",
       "app_name": "billing",
       "app_id": "11111111-1111-1111-1111-111111111111",
+      "dispatch_group": "normal",
       "status": "running",
       "started_at": "2026-12-05T17:01:00Z",
       "active_workers": 1,
@@ -435,4 +511,121 @@ Deployed applications are stored under `deploy.apps-path`:
 ```
 
 When GARA starts (after the internal WebSocket tunnel server is listening), it reads all installed applications from `deploy.apps-path` and executes each application's GARA-generated startup script (`start.ps1` via PowerShell on Windows, `start.sh` on Unix) if present, passing `GARA_APP_NAME`, `GARA_APP_DIR`, and `GARA_INTERNAL_WS_PORT` in the process environment.
+
+---
+
+### 7. Multi-Node Clustering & Inter-Node WebSockets (`/__cluster`)
+
+When `cluster.enabled: true` is configured, each GARA node starts a dedicated cluster WebSocket server on `cluster.port` (default `11807`), discovers peer nodes, announces when its primary HTTP/HTTPS servers are up and available, and maintains persistent bidirectional WebSocket connections across the cluster.
+
+#### Peer Discovery
+
+1. **UDP LAN Broadcast Discovery (`cluster.discovery-enabled: true`)**:
+   - Nodes broadcast JSON `ClusterDiscoveryPacket` datagrams (`magic: "gara-cluster-v1"`) to `discovery-addr:discovery-port` immediately on startup, when HTTP/HTTPS availability updates, and every `discovery-interval`.
+   - When `auth-token` / `GARA_CLUSTER_TOKEN` is set, packets include an HMAC-SHA256 hex digest in `auth_mac`; the raw secret is never sent over UDP.
+   - Unspecified advertised hosts (`0.0.0.0` / `::`) are automatically resolved to the UDP sender's IP address.
+2. **Static Peer List (`cluster.peers`)**:
+   - Nodes dial configured static peers (`host:port` or `ws://host:port/path`) and automatically reconnect with bounded exponential backoff (`reconnect-interval` up to `30s`).
+3. **Peer Gossip**:
+   - Connected nodes exchange `known_peers` during `node_hello` handshakes (and periodic heartbeats) so newly joined nodes learn about other peers in the mesh.
+
+#### Inter-Node WebSocket Wire Protocol
+
+Connections are authenticated via the `X-Gara-Cluster-Token` header when a cluster token is configured (`401 Unauthorized` on mismatch). Duplicate simultaneous connections between two nodes are resolved deterministically (`selfNodeID < remoteNodeID` keeps outbound, `selfNodeID > remoteNodeID` keeps inbound).
+
+JSON `TextMessage` frame types (`ClusterMessage`):
+
+| Message `type` | Purpose |
+| --- | --- |
+| `node_hello` | Bidirectional handshake carrying `node` (`ClusterNodeInfo`) and `known_peers`. Self-connections are rejected. |
+| `node_heartbeat` | Periodic keepalive carrying current `node` info, `known_peers`, and `sent_at` (Unix nanoseconds); paired with WebSocket `Ping` frames. |
+| `node_heartbeat_ack` | Reply echoing `sent_at` in `reply_to` so the sender measures and tracks `last_rtt_ms`. |
+| `node_status` | Broadcast immediately when a node's HTTP/HTTPS servers become `"available"` or status changes. |
+| `node_bye` | Sent during graceful shutdown before closing peer sockets so peers mark the node `"disconnected"`. |
+| `dispatch_assignment` | Broadcast by the lowest-`NodeID` coordinator whenever cluster membership or dispatch config changes, carrying `coordinator_id`, monotonic `epoch`, and per-node `assignments`. |
+| `cluster_proxy_request` | Forwards an incoming HTTP/HTTPS request (`proxy_id`, `proxy_req`) to a peer assigned to the target dispatching group; followed immediately by a `BinaryMessage` when `proxy_req.has_body` is `true`. |
+| `cluster_proxy_response_start` | Streams response HTTP status and headers (`proxy_frame`) back to the originating node. |
+| `cluster_proxy_response_chunk` | Streams response body chunks (`proxy_frame`); followed immediately by a `BinaryMessage` when `proxy_frame.has_body` is `true`. |
+| `cluster_proxy_response_end` | Terminates a proxied response stream (carrying optional `error` if execution failed before headers were sent). |
+| `cluster_proxy_cancel` | Notifies the target node to cancel an in-flight proxied request when the originating HTTP caller disconnects. |
+
+#### Dispatching Groups & Group-Aware Multi-Node Routing
+
+1. **Dispatching Group Configuration & Extensibility**:
+   - Groups are defined under `dispatch.groups` in YAML (defaulting to a single `"normal"` group at `100%` when omitted). Each group specifies **either** `percent` (`1`–`100`) **or** `count` (`>= 1`), never both and never neither.
+   - At least one `"normal"` group must always exist; any application not mapped in `dispatch.apps` defaults to `"normal"`.
+   - Lookup is abstracted behind the `DispatchConfigProvider` interface (`StaticDispatchProvider` for YAML) so future HTTP API or database-backed providers can be plugged in without changing routing or cluster code.
+2. **Deterministic Coordinator & Multi-Group Assignment**:
+   - Among all active nodes (`{self} ∪ connected peers`), the node with the lexicographically lowest `NodeID` acts automatically as the **dispatch coordinator**.
+   - Whenever nodes start, join, or leave, the coordinator runs `AssignDispatchGroups` using a deterministic **spread-first / least-loaded** algorithm:
+     - Active node IDs are sorted ascending and groups are allocated in config order.
+     - For each group, nodes are ranked by fewest assigned groups first (tie-breaking by `NodeID` ascending), filling isolated nodes before overlapping multiple groups onto a single node.
+     - A node can be assigned one or more groups; any active node left unassigned after explicit group allocations falls back to `"normal"`.
+   - The coordinator increments `dispatch_epoch` and broadcasts `dispatch_assignment` over the persistent cluster WebSocket mesh.
+3. **Group-Aware Tunnel Request Routing**:
+   - Worker applications connect to each GARA node's internal WebSocket port (`/__start/{application_name}`).
+   - When `cluster.enabled: false` (single-node mode), all HTTP/HTTPS requests execute locally as before.
+   - When `cluster.enabled: true`:
+     - GARA resolves the target application's dispatching group (`dispatch.apps[app_name]` or `"normal"`).
+     - If the local node **is assigned** to that group, GARA executes the request locally via `TunnelStart` (and if no local worker is connected while another node in the same group is connected, falls back to proxying to that peer).
+     - If the local node **is not assigned** to that group, GARA protects the local node and forwards the request over the persistent inter-node WebSocket mesh (round-robin across connected peers assigned to that group), streaming response status, headers, and binary chunks back to the caller in real time.
+
+#### Cluster Status Endpoint (`/__cluster`) & Metrics Integration (`/__metrics`)
+
+When clustering is enabled:
+- Active HTTP/HTTPS servers expose `GET /<cluster.status-path>` (default `/__cluster`, `Cache-Control: no-store`, WebSocket upgrades rejected with `400 Bad Request`).
+- `/__metrics` also includes the `cluster` snapshot object when clustering is enabled (omitted when disabled), and each entry in `applications` reports its resolved `dispatch_group`.
+
+```bash
+curl http://localhost:8080/__cluster
+```
+
+Example response:
+
+```json
+{
+  "enabled": true,
+  "self": {
+    "node_id": "node-a",
+    "advertise_addr": "10.0.0.10:11807",
+    "ws_path": "/__cluster/ws",
+    "http_active": true,
+    "http_port": 8080,
+    "https_active": false,
+    "status": "available",
+    "started_at": "2026-12-20T23:00:00Z",
+    "dispatch_groups": ["heavy"]
+  },
+  "coordinator_id": "node-a",
+  "dispatch_epoch": 2,
+  "dispatch_groups": [
+    { "name": "heavy", "count": 1 },
+    { "name": "normal", "percent": 75 }
+  ],
+  "app_dispatch_groups": {
+    "video_encoder": "heavy",
+    "billing": "normal"
+  },
+  "connected_peers": 1,
+  "known_peers": 1,
+  "peers": [
+    {
+      "node_id": "node-b",
+      "advertise_addr": "10.0.0.11:11807",
+      "remote_addr": "10.0.0.11:11807",
+      "direction": "outbound",
+      "source": "udp",
+      "status": "connected",
+      "http_active": true,
+      "http_port": 8080,
+      "https_active": false,
+      "started_at": "2026-12-20T22:59:50Z",
+      "connected_at": "2026-12-20T23:00:01Z",
+      "last_seen": "2026-12-20T23:00:11Z",
+      "last_rtt_ms": 1,
+      "dispatch_groups": ["normal"]
+    }
+  ]
+}
+```
 

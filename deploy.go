@@ -31,6 +31,7 @@ const (
 	maxDeployRequestBody  = 1 << 20   // 1 MiB JSON body cap
 	maxDeployExtractBytes = 256 << 20 // 256 MiB extracted archive cap
 	maxDeployExtractFiles = 50000
+	defaultAppStopTimeout = 5 * time.Second
 )
 
 var ErrInvalidDeployRequest = errors.New("invalid deploy request")
@@ -44,8 +45,44 @@ type AppStartResult struct {
 	Err        error
 }
 
-// DeployManager coordinates deploying GitHub repositories locally and starting
-// installed applications on GARA startup.
+// AppReconcileResult captures the outcome of reconciling managed applications
+// against a node's active dispatching groups.
+type AppReconcileResult struct {
+	Groups  []string
+	Started []string
+	Stopped []string
+	Kept    []string
+	Skipped []string
+	Errors  map[string]error
+}
+
+type managedAppProcess struct {
+	app        DeployedAppInfo
+	scriptPath string
+	pid        int
+	done       chan struct{}
+	stopFn     func(ctx context.Context) error
+	stopOnce   sync.Once
+	stopErr    error
+}
+
+// -------------------------------------------------------------------
+// Function: stop
+// -------------------------------------------------------------------
+func (p *managedAppProcess) stop(ctx context.Context) error {
+	if p == nil {
+		return nil
+	}
+	p.stopOnce.Do(func() {
+		if p.stopFn != nil {
+			p.stopErr = p.stopFn(ctx)
+		}
+	})
+	return p.stopErr
+}
+
+// DeployManager coordinates deploying GitHub repositories locally and managing
+// installed application lifecycles on startup and across dispatching group updates.
 type DeployManager struct {
 	appsPath       string
 	githubToken    string
@@ -53,15 +90,22 @@ type DeployManager struct {
 	httpClient     *http.Client
 	internalWSPort int
 
-	mu           sync.Mutex
-	targetOS     string
-	scriptRunner func(app DeployedAppInfo, scriptPath string) error
-	cmdRunner    cmdRunnerFunc
+	reconcileMu      sync.Mutex
+	mu               sync.Mutex
+	targetOS         string
+	dispatchProvider DispatchConfigProvider
+	tunnelReg        *TunnelStart
+	runningApps      map[string]*managedAppProcess
+	activeGroups     map[string]bool
+	stopTimeout      time.Duration
+	scriptRunner     func(app DeployedAppInfo, scriptPath string) error
+	scriptStopper    func(ctx context.Context, app DeployedAppInfo) error
+	cmdRunner        cmdRunnerFunc
 }
 
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 // Function: NewDeployManager
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 func NewDeployManager(acConfig GARAConfig) *DeployManager {
 	mgr := &DeployManager{
 		appsPath:       strings.TrimSpace(acConfig.Deploy.AppsPath),
@@ -70,10 +114,103 @@ func NewDeployManager(acConfig GARAConfig) *DeployManager {
 		httpClient:     &http.Client{Timeout: 60 * time.Second},
 		internalWSPort: acConfig.Tunnel.InternalWSPort,
 		targetOS:       runtime.GOOS,
+		runningApps:    make(map[string]*managedAppProcess),
+		stopTimeout:    defaultAppStopTimeout,
 		cmdRunner:      defaultCmdRunner,
 	}
-	mgr.scriptRunner = mgr.defaultStartScriptRunner
 	return mgr
+}
+
+// -------------------------------------------------------------------
+// Function: SetDispatchProvider
+// -------------------------------------------------------------------
+func (m *DeployManager) SetDispatchProvider(p DispatchConfigProvider) {
+	m.mu.Lock()
+	m.dispatchProvider = p
+	m.mu.Unlock()
+}
+
+// -------------------------------------------------------------------
+// Function: SetTunnelStart
+// -------------------------------------------------------------------
+func (m *DeployManager) SetTunnelStart(reg *TunnelStart) {
+	m.mu.Lock()
+	m.tunnelReg = reg
+	m.mu.Unlock()
+}
+
+// -------------------------------------------------------------------
+// Function: ResolveAppGroup
+// -------------------------------------------------------------------
+func (m *DeployManager) ResolveAppGroup(appName string) string {
+	m.mu.Lock()
+	provider := m.dispatchProvider
+	m.mu.Unlock()
+	if provider == nil {
+		return defaultDispatchGroup
+	}
+	group := strings.TrimSpace(provider.AppGroup(appName))
+	if group == "" {
+		return defaultDispatchGroup
+	}
+	return group
+}
+
+// -------------------------------------------------------------------
+// Function: RunningApps
+// -------------------------------------------------------------------
+func (m *DeployManager) RunningApps() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	names := make([]string, 0, len(m.runningApps))
+	for name := range m.runningApps {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// -------------------------------------------------------------------
+// Function: ActiveGroups
+// -------------------------------------------------------------------
+func (m *DeployManager) ActiveGroups() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.activeGroups == nil {
+		return nil
+	}
+	groups := make([]string, 0, len(m.activeGroups))
+	for g := range m.activeGroups {
+		groups = append(groups, g)
+	}
+	sort.Strings(groups)
+	return groups
+}
+
+// -------------------------------------------------------------------
+// Function: IsAppAllowedByActiveGroups
+// -------------------------------------------------------------------
+func (m *DeployManager) IsAppAllowedByActiveGroups(appName string) bool {
+	group := m.ResolveAppGroup(appName)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.activeGroups == nil {
+		return true
+	}
+	return m.activeGroups[group]
+}
+
+// -------------------------------------------------------------------
+// Function: effectiveStopTimeout
+// -------------------------------------------------------------------
+func (m *DeployManager) effectiveStopTimeout() time.Duration {
+	m.mu.Lock()
+	timeout := m.stopTimeout
+	m.mu.Unlock()
+	if timeout <= 0 {
+		return defaultAppStopTimeout
+	}
+	return timeout
 }
 
 func (m *DeployManager) effectiveOS() string {
@@ -83,9 +220,9 @@ func (m *DeployManager) effectiveOS() string {
 	return runtime.GOOS
 }
 
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 // Function: normalizeDeployPath
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 func normalizeDeployPath(asDeployPath string) string {
 	lsPath := strings.TrimPrefix(strings.TrimSpace(asDeployPath), "/")
 	if lsPath == "" {
@@ -94,9 +231,9 @@ func normalizeDeployPath(asDeployPath string) string {
 	return lsPath
 }
 
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 // Function: parseGitHubRepo
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 func parseGitHubRepo(asOwner, asRepo string) (string, string, error) {
 	owner := strings.TrimSpace(asOwner)
 	repo := strings.TrimSpace(asRepo)
@@ -131,9 +268,9 @@ func parseGitHubRepo(asOwner, asRepo string) (string, string, error) {
 	return owner, repo, nil
 }
 
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 // Function: isSafeIdentifier
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 func isSafeIdentifier(asVal string) bool {
 	if asVal == "" || asVal == "." || asVal == ".." {
 		return false
@@ -144,9 +281,9 @@ func isSafeIdentifier(asVal string) bool {
 	return true
 }
 
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 // Function: validateAppName
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 func validateAppName(asAppName string) error {
 	trimmed := strings.TrimSpace(asAppName)
 	if !isSafeIdentifier(trimmed) {
@@ -158,9 +295,9 @@ func validateAppName(asAppName string) error {
 	return nil
 }
 
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 // Function: newGitHubClient
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 func (m *DeployManager) newGitHubClient(ctx context.Context) *github.Client {
 	opts := []github.Option{
 		github.WithContext(ctx),
@@ -177,9 +314,9 @@ func (m *DeployManager) newGitHubClient(ctx context.Context) *github.Client {
 	return github.NewClient(opts...)
 }
 
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 // Function: apiBaseURL
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 func (m *DeployManager) apiBaseURL() string {
 	if m.githubBaseURL != "" {
 		return m.githubBaseURL
@@ -187,9 +324,9 @@ func (m *DeployManager) apiBaseURL() string {
 	return github.DefaultBaseURL
 }
 
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 // Function: doGitHubJSON
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 func (m *DeployManager) doGitHubJSON(ctx context.Context, endpoint string, out any) (int, error) {
 	fullURL := m.apiBaseURL() + "/" + strings.TrimLeft(endpoint, "/")
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
@@ -236,9 +373,9 @@ func (m *DeployManager) doGitHubJSON(ctx context.Context, endpoint string, out a
 	return resp.StatusCode, nil
 }
 
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 // Function: resolveVersion
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 func (m *DeployManager) resolveVersion(ctx context.Context, owner, repo, requestedVersion, defaultBranch string) (string, string, error) {
 	ver := strings.TrimSpace(requestedVersion)
 	if !strings.EqualFold(ver, "latest") {
@@ -275,9 +412,9 @@ func (m *DeployManager) resolveVersion(ctx context.Context, owner, repo, request
 	return strings.TrimSpace(defaultBranch), "default_branch", nil
 }
 
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 // Function: Deploy
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 func (m *DeployManager) Deploy(ctx context.Context, req DeployRequest) (*DeployedAppInfo, error) {
 	if m.appsPath == "" {
 		return nil, fmt.Errorf("deploy apps-path is not configured")
@@ -364,6 +501,12 @@ func (m *DeployManager) Deploy(ctx context.Context, req DeployRequest) (*Deploye
 
 	sourceDir := filepath.Join(installDir, appSourceDirName)
 
+	// If this application is currently running, stop it cleanly before replacing
+	// its files on disk (prevents Windows file locks and orphaned processes).
+	if err := m.StopApp(ctx, appName); err != nil {
+		log.Printf("warning: failed stopping existing app=%q before redeploy: %v", appName, err)
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -418,9 +561,9 @@ func (m *DeployManager) Deploy(ctx context.Context, req DeployRequest) (*Deploye
 	return &info, nil
 }
 
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 // Function: ListDeployedApps
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 func (m *DeployManager) ListDeployedApps() ([]DeployedAppInfo, error) {
 	if m.appsPath == "" {
 		return make([]DeployedAppInfo, 0), nil
@@ -477,10 +620,13 @@ func (m *DeployManager) ListDeployedApps() ([]DeployedAppInfo, error) {
 	return apps, nil
 }
 
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 // Function: StartDeployedApps
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 func (m *DeployManager) StartDeployedApps() []AppStartResult {
+	m.reconcileMu.Lock()
+	defer m.reconcileMu.Unlock()
+
 	apps, err := m.ListDeployedApps()
 	if err != nil {
 		log.Printf("failed listing deployed applications from %q: %v", m.appsPath, err)
@@ -504,7 +650,16 @@ func (m *DeployManager) StartDeployedApps() []AppStartResult {
 			continue
 		}
 
-		if err := m.startApp(app); err != nil {
+		m.mu.Lock()
+		_, alreadyRunning := m.runningApps[app.AppName]
+		m.mu.Unlock()
+		if alreadyRunning {
+			res.Skipped = true
+			results = append(results, res)
+			continue
+		}
+
+		if err := m.startManagedApp(app); err != nil {
 			log.Printf("failed starting deployed app=%q (%s): %v", app.AppName, app.StartScriptPath, err)
 			res.Err = err
 		} else {
@@ -515,30 +670,321 @@ func (m *DeployManager) StartDeployedApps() []AppStartResult {
 	return results
 }
 
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
+// Function: ReconcileAppsForGroups
+// -------------------------------------------------------------------
+func (m *DeployManager) ReconcileAppsForGroups(ctx context.Context, groups []string) AppReconcileResult {
+	m.reconcileMu.Lock()
+	defer m.reconcileMu.Unlock()
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	groupSet := make(map[string]bool, len(groups))
+	normGroups := make([]string, 0, len(groups))
+	for _, g := range groups {
+		g = strings.TrimSpace(g)
+		if g == "" || groupSet[g] {
+			continue
+		}
+		groupSet[g] = true
+		normGroups = append(normGroups, g)
+	}
+	sort.Strings(normGroups)
+
+	m.mu.Lock()
+	m.activeGroups = groupSet
+	runningNames := make([]string, 0, len(m.runningApps))
+	for name := range m.runningApps {
+		runningNames = append(runningNames, name)
+	}
+	m.mu.Unlock()
+
+	sort.Strings(runningNames)
+
+	result := AppReconcileResult{
+		Groups: normGroups,
+	}
+
+	// Phase 1: Shut down any running applications whose group is no longer assigned to this node.
+	for _, appName := range runningNames {
+		appGroup := m.ResolveAppGroup(appName)
+		if groupSet[appGroup] {
+			continue
+		}
+		stopped, err := m.stopManagedApp(ctx, appName)
+		if err != nil {
+			if result.Errors == nil {
+				result.Errors = make(map[string]error)
+			}
+			result.Errors[appName] = err
+		}
+		if stopped {
+			result.Stopped = append(result.Stopped, appName)
+		}
+	}
+
+	// Phase 2: Start applications belonging to the active groups (keeping already-running ones).
+	apps, err := m.ListDeployedApps()
+	if err != nil {
+		log.Printf("failed listing deployed applications from %q during group reconcile: %v", m.appsPath, err)
+		if result.Errors == nil {
+			result.Errors = make(map[string]error)
+		}
+		result.Errors["*"] = err
+		return result
+	}
+
+	for _, app := range apps {
+		appGroup := m.ResolveAppGroup(app.AppName)
+		if !groupSet[appGroup] {
+			continue
+		}
+
+		m.mu.Lock()
+		_, alreadyRunning := m.runningApps[app.AppName]
+		m.mu.Unlock()
+
+		if alreadyRunning {
+			result.Kept = append(result.Kept, app.AppName)
+			continue
+		}
+
+		if !app.HasStartScript || app.StartScriptPath == "" {
+			log.Printf("deployed app=%q (group=%q) has no %s, skipping startup",
+				app.AppName, appGroup, startScriptNameForOS(m.effectiveOS()))
+			result.Skipped = append(result.Skipped, app.AppName)
+			continue
+		}
+
+		if err := m.startManagedApp(app); err != nil {
+			log.Printf("failed starting deployed app=%q (group=%q, script=%s): %v",
+				app.AppName, appGroup, app.StartScriptPath, err)
+			if result.Errors == nil {
+				result.Errors = make(map[string]error)
+			}
+			result.Errors[app.AppName] = err
+			continue
+		}
+		result.Started = append(result.Started, app.AppName)
+	}
+
+	sort.Strings(result.Started)
+	sort.Strings(result.Stopped)
+	sort.Strings(result.Kept)
+	sort.Strings(result.Skipped)
+
+	log.Printf("reconciled apps for dispatch groups %v: started=%v stopped=%v kept=%v skipped=%v",
+		result.Groups, result.Started, result.Stopped, result.Kept, result.Skipped)
+	return result
+}
+
+// -------------------------------------------------------------------
+// Function: StopApp
+// -------------------------------------------------------------------
+func (m *DeployManager) StopApp(ctx context.Context, appName string) error {
+	appName = strings.TrimSpace(appName)
+	if appName == "" {
+		return nil
+	}
+	m.reconcileMu.Lock()
+	defer m.reconcileMu.Unlock()
+
+	_, err := m.stopManagedApp(ctx, appName)
+	return err
+}
+
+// -------------------------------------------------------------------
+// Function: Shutdown
+// -------------------------------------------------------------------
+func (m *DeployManager) Shutdown(ctx context.Context) error {
+	if ctx == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), m.effectiveStopTimeout())
+		defer cancel()
+	}
+
+	m.reconcileMu.Lock()
+	defer m.reconcileMu.Unlock()
+
+	m.mu.Lock()
+	procs := make(map[string]*managedAppProcess, len(m.runningApps))
+	for name, proc := range m.runningApps {
+		procs[name] = proc
+	}
+	tunnelReg := m.tunnelReg
+	m.mu.Unlock()
+
+	if len(procs) == 0 {
+		return nil
+	}
+
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+	)
+
+	for appName, proc := range procs {
+		wg.Add(1)
+		go func(name string, p *managedAppProcess) {
+			defer wg.Done()
+			err := p.stop(ctx)
+
+			m.mu.Lock()
+			if cur, ok := m.runningApps[name]; ok && cur == p {
+				delete(m.runningApps, name)
+			}
+			m.mu.Unlock()
+
+			if tunnelReg != nil {
+				tunnelReg.DisconnectApp(name)
+			}
+
+			if err != nil {
+				log.Printf("shutdown stop app=%q failed: %v", name, err)
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = fmt.Errorf("stopping app %q: %w", name, err)
+				}
+				errMu.Unlock()
+			} else {
+				log.Printf("shutdown stopped app=%q", name)
+			}
+		}(appName, proc)
+	}
+
+	wg.Wait()
+	return firstErr
+}
+
+// -------------------------------------------------------------------
+// Function: startAppForDeploy
+// -------------------------------------------------------------------
+func (m *DeployManager) startAppForDeploy(app DeployedAppInfo) (bool, error) {
+	if !app.HasStartScript || app.StartScriptPath == "" {
+		return false, nil
+	}
+	m.reconcileMu.Lock()
+	defer m.reconcileMu.Unlock()
+
+	if !m.IsAppAllowedByActiveGroups(app.AppName) {
+		log.Printf("deployed app=%q (group=%q) is not in active dispatch groups %v; skipping local startup",
+			app.AppName, m.ResolveAppGroup(app.AppName), m.ActiveGroups())
+		return false, nil
+	}
+	if err := m.startManagedApp(app); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// -------------------------------------------------------------------
 // Function: startApp
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 func (m *DeployManager) startApp(app DeployedAppInfo) error {
+	m.reconcileMu.Lock()
+	defer m.reconcileMu.Unlock()
+	return m.startManagedApp(app)
+}
+
+// -------------------------------------------------------------------
+// Function: startManagedApp
+// -------------------------------------------------------------------
+func (m *DeployManager) startManagedApp(app DeployedAppInfo) error {
 	if !app.HasStartScript || app.StartScriptPath == "" {
 		return nil
 	}
+
+	m.mu.Lock()
 	runner := m.scriptRunner
+	m.mu.Unlock()
+
 	if runner == nil {
-		runner = m.defaultStartScriptRunner
+		_, err := m.launchOSManagedProcess(app, app.StartScriptPath)
+		return err
 	}
-	return runner(app, app.StartScriptPath)
+
+	if err := runner(app, app.StartScriptPath); err != nil {
+		return err
+	}
+
+	proc := &managedAppProcess{
+		app:        app,
+		scriptPath: app.StartScriptPath,
+		done:       make(chan struct{}),
+		stopFn: func(ctx context.Context) error {
+			m.mu.Lock()
+			stopper := m.scriptStopper
+			m.mu.Unlock()
+			if stopper != nil {
+				return stopper(ctx, app)
+			}
+			return nil
+		},
+	}
+
+	m.mu.Lock()
+	if m.runningApps == nil {
+		m.runningApps = make(map[string]*managedAppProcess)
+	}
+	m.runningApps[app.AppName] = proc
+	m.mu.Unlock()
+	return nil
 }
 
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
+// Function: stopManagedApp
+// -------------------------------------------------------------------
+func (m *DeployManager) stopManagedApp(ctx context.Context, appName string) (bool, error) {
+	m.mu.Lock()
+	proc, exists := m.runningApps[appName]
+	tunnelReg := m.tunnelReg
+	m.mu.Unlock()
+
+	if !exists || proc == nil {
+		return false, nil
+	}
+
+	stopErr := proc.stop(ctx)
+
+	m.mu.Lock()
+	if cur, ok := m.runningApps[appName]; ok && cur == proc {
+		delete(m.runningApps, appName)
+	}
+	m.mu.Unlock()
+
+	if tunnelReg != nil {
+		tunnelReg.DisconnectApp(appName)
+	}
+
+	if stopErr != nil {
+		log.Printf("stopped app=%q with error: %v", appName, stopErr)
+	} else {
+		log.Printf("stopped app=%q", appName)
+	}
+	return true, stopErr
+}
+
+// -------------------------------------------------------------------
 // Function: defaultStartScriptRunner
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 func (m *DeployManager) defaultStartScriptRunner(app DeployedAppInfo, scriptPath string) error {
+	_, err := m.launchOSManagedProcess(app, scriptPath)
+	return err
+}
+
+// -------------------------------------------------------------------
+// Function: launchOSManagedProcess
+// -------------------------------------------------------------------
+func (m *DeployManager) launchOSManagedProcess(app DeployedAppInfo, scriptPath string) (*managedAppProcess, error) {
 	var cmd *exec.Cmd
 
 	if m.effectiveOS() == "windows" || strings.HasSuffix(strings.ToLower(scriptPath), ".ps1") {
 		psShell, err := findWindowsPowerShell()
 		if err != nil {
-			return err
+			return nil, err
 		}
 		cmd = exec.Command(psShell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", scriptPath)
 	} else {
@@ -561,27 +1007,108 @@ func (m *DeployManager) defaultStartScriptRunner(app DeployedAppInfo, scriptPath
 	)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
+	configureManagedCmd(cmd)
 
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("executing %q: %w", scriptPath, err)
+		return nil, fmt.Errorf("executing %q: %w", scriptPath, err)
 	}
 
-	log.Printf("started deployed app=%q via %q (pid=%d)", app.AppName, scriptPath, cmd.Process.Pid)
+	pid := cmd.Process.Pid
+	done := make(chan struct{})
+	stopTimeout := m.effectiveStopTimeout()
 
-	go func(appName string, pid int) {
-		if err := cmd.Wait(); err != nil {
+	proc := &managedAppProcess{
+		app:        app,
+		scriptPath: scriptPath,
+		pid:        pid,
+		done:       done,
+		stopFn: func(ctx context.Context) error {
+			return stopOSManagedProcess(ctx, cmd, done, stopTimeout)
+		},
+	}
+
+	m.mu.Lock()
+	if m.runningApps == nil {
+		m.runningApps = make(map[string]*managedAppProcess)
+	}
+	m.runningApps[app.AppName] = proc
+	m.mu.Unlock()
+
+	log.Printf("started deployed app=%q via %q (pid=%d)", app.AppName, scriptPath, pid)
+
+	go func(appName string, pid int, tracked *managedAppProcess) {
+		err := cmd.Wait()
+		close(tracked.done)
+
+		m.mu.Lock()
+		if cur, ok := m.runningApps[appName]; ok && cur == tracked {
+			delete(m.runningApps, appName)
+		}
+		m.mu.Unlock()
+
+		if err != nil {
 			log.Printf("deployed app=%q (pid=%d) exited with error: %v", appName, pid, err)
 		} else {
 			log.Printf("deployed app=%q (pid=%d) exited cleanly", appName, pid)
 		}
-	}(app.AppName, cmd.Process.Pid)
+	}(app.AppName, pid, proc)
 
-	return nil
+	return proc, nil
 }
 
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
+// Function: stopOSManagedProcess
+// -------------------------------------------------------------------
+func stopOSManagedProcess(ctx context.Context, cmd *exec.Cmd, done <-chan struct{}, stopTimeout time.Duration) error {
+	select {
+	case <-done:
+		return nil
+	default:
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if stopTimeout <= 0 {
+		stopTimeout = defaultAppStopTimeout
+	}
+
+	graceErr := gracefulStopProcess(cmd)
+	if graceErr == nil {
+		timer := time.NewTimer(stopTimeout)
+		defer timer.Stop()
+		select {
+		case <-done:
+			return nil
+		case <-timer.C:
+		case <-ctx.Done():
+		}
+	} else {
+		select {
+		case <-done:
+			return nil
+		default:
+		}
+	}
+
+	killErr := forceKillProcess(cmd)
+
+	reapTimer := time.NewTimer(2 * time.Second)
+	defer reapTimer.Stop()
+	select {
+	case <-done:
+		return nil
+	case <-reapTimer.C:
+		if killErr != nil {
+			return fmt.Errorf("force killing pid %d: %w", cmd.Process.Pid, killErr)
+		}
+		return fmt.Errorf("timed out waiting for pid %d to exit after kill", cmd.Process.Pid)
+	}
+}
+
+// -------------------------------------------------------------------
 // Function: findWindowsPowerShell
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 func findWindowsPowerShell() (string, error) {
 	for _, candidate := range []string{"pwsh", "powershell"} {
 		if p, err := exec.LookPath(candidate); err == nil {
@@ -591,9 +1118,9 @@ func findWindowsPowerShell() (string, error) {
 	return "", errors.New("no PowerShell executable (pwsh or powershell) found in PATH to run start.ps1")
 }
 
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 // Function: hasShebang
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 func hasShebang(scriptPath string) bool {
 	f, err := os.Open(scriptPath)
 	if err != nil {
@@ -605,9 +1132,9 @@ func hasShebang(scriptPath string) bool {
 	return err == nil && n == 2 && bytes.Equal(buf[:], []byte("#!"))
 }
 
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 // Function: findGeneratedStartScript
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 // findGeneratedStartScript returns GARA's dynamically generated startup script
 // (start.ps1 on Windows, start.sh on Unix) in installDir, intentionally ignoring
 // any startup script shipped inside the repository.
@@ -622,9 +1149,9 @@ func findGeneratedStartScript(installDir, targetOS string) string {
 	return ""
 }
 
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 // Function: writeAppInfoAtomic
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 func writeAppInfoAtomic(destPath string, info DeployedAppInfo) error {
 	data, err := json.MarshalIndent(info, "", "  ")
 	if err != nil {
@@ -659,9 +1186,9 @@ func writeAppInfoAtomic(destPath string, info DeployedAppInfo) error {
 	return nil
 }
 
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 // Function: extractTarGz
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 func extractTarGz(r io.Reader, destDir string) error {
 	gzr, err := gzip.NewReader(r)
 	if err != nil {
@@ -747,9 +1274,9 @@ func extractTarGz(r io.Reader, destDir string) error {
 	return nil
 }
 
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 // Function: stripFirstPathSegment
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 func stripFirstPathSegment(name string) string {
 	trimmed := strings.TrimLeft(strings.ReplaceAll(name, "\\", "/"), "/")
 	if trimmed == "" {
@@ -762,9 +1289,9 @@ func stripFirstPathSegment(name string) string {
 	return strings.TrimLeft(trimmed[idx+1:], "/")
 }
 
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 // Function: isWithinDir
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 func isWithinDir(baseDir, targetPath string) bool {
 	rel, err := filepath.Rel(baseDir, targetPath)
 	if err != nil {
@@ -773,9 +1300,9 @@ func isWithinDir(baseDir, targetPath string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 // Function: deployHandler
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 func deployHandler(mgr *DeployManager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if websocket.IsWebSocketUpgrade(r) {
@@ -814,11 +1341,17 @@ func deployHandler(mgr *DeployManager) http.HandlerFunc {
 
 			started := false
 			if req.Start && info.HasStartScript {
-				if err := mgr.startApp(*info); err != nil {
-					http.Error(w, fmt.Sprintf("deployed %q but failed to run %s: %v", info.AppName, filepath.Base(info.StartScriptPath), err), http.StatusInternalServerError)
-					return
+				if mgr.IsAppAllowedByActiveGroups(info.AppName) {
+					didStart, err := mgr.startAppForDeploy(*info)
+					if err != nil {
+						http.Error(w, fmt.Sprintf("deployed %q but failed to run %s: %v", info.AppName, filepath.Base(info.StartScriptPath), err), http.StatusInternalServerError)
+						return
+					}
+					started = didStart
+				} else {
+					log.Printf("deployed app=%q (group=%q) is not in this node's active dispatch groups %v; skipping local startup",
+						info.AppName, mgr.ResolveAppGroup(info.AppName), mgr.ActiveGroups())
 				}
-				started = true
 			}
 
 			w.Header().Set("Content-Type", "application/json")
@@ -837,9 +1370,9 @@ func deployHandler(mgr *DeployManager) http.HandlerFunc {
 	}
 }
 
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 // Function: httpStatusForDeployError
-//-------------------------------------------------------------------
+// -------------------------------------------------------------------
 func httpStatusForDeployError(err error) int {
 	switch {
 	case errors.Is(err, ErrInvalidDeployRequest), errors.Is(err, github.ErrInvalidInput):
