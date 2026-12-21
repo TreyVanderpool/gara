@@ -42,14 +42,21 @@ var (
 func main() {
 	gcRTI = InitializeGARA()
 	lcWaitGroup := &sync.WaitGroup{}
-	lcErrorChannel := make( chan error, 3 )
+	lcErrorChannel := make( chan error, 4 )
 	var primaryHTTPS *http.Server
 	var primaryHTTP *http.Server
+	var clusterMgr *ClusterManager
 
 	reg := NewTunnelStart( 512, map[string]int{
 		"billing": 256,
 		"search":  1024,
 	} )
+
+	dispatchProvider, err := NewStaticDispatchProvider( gcRTI.Config.Dispatch )
+	if err != nil {
+		log.Fatalf( "failed to initialize dispatch config provider: %v", err )
+	}
+	reg.SetDispatchProvider( dispatchProvider )
 
 	// Start the internal WebSocket server first.
 	// Make sure it's up and running before accepting any HTTP requests that need
@@ -63,19 +70,75 @@ func main() {
 	var deployMgr *DeployManager
 	if gcRTI.Config.Deploy.AppsPath != "" {
 		deployMgr = NewDeployManager( gcRTI.Config )
-		// Start all previously deployed applications that have a start.sh script.
+		deployMgr.SetDispatchProvider( dispatchProvider )
+		deployMgr.SetTunnelStart( reg )
+	}
+
+	if gcRTI.Config.Cluster.Enabled {
+		clusterMgr = NewClusterManager( gcRTI.Config.Cluster )
+		clusterMgr.SetDispatchProvider( dispatchProvider )
+		clusterMgr.SetTunnelStart( reg )
+		clusterMgr.SetErrorChannel( lcErrorChannel )
+		if err := clusterMgr.Start(); err != nil {
+			log.Fatalf( "failed to start cluster manager: %v", err )
+		}
+		reg.SetClusterManager( clusterMgr )
+
+		regCtx, regCancel := context.WithTimeout( context.Background(), gcRTI.Config.Cluster.RegistrationTimeout )
+		assignedGroups := bootstrapClusterApps( regCtx, clusterMgr, deployMgr )
+		regCancel()
+		log.Printf( "cluster registration complete: node_id=%s coordinator=%s dispatch_groups=%v",
+			clusterMgr.NodeID(), clusterMgr.CoordinatorID(), assignedGroups )
+	} else if deployMgr != nil {
+		// Single-node mode: start all previously deployed applications.
 		deployMgr.StartDeployedApps()
 	}
 
 	if gcRTI.Config.HTTPS.Active {
-		primaryHTTPS = startHTTPSServer( reg, deployMgr, lcWaitGroup, lcErrorChannel )
+		primaryHTTPS = startHTTPSServer( reg, deployMgr, clusterMgr, lcWaitGroup, lcErrorChannel )
 	}
 
 	if gcRTI.Config.HTTP.Active {
-		primaryHTTP = startHTTPServer( reg, deployMgr, lcWaitGroup, lcErrorChannel )
+		primaryHTTP = startHTTPServer( reg, deployMgr, clusterMgr, lcWaitGroup, lcErrorChannel )
 	}
 
-	waitForShutdown( primaryHTTP, primaryHTTPS, internalWS, lcWaitGroup, lcErrorChannel )
+	if clusterMgr != nil {
+		clusterMgr.SetAvailability(
+			gcRTI.Config.HTTP.Active,
+			gcRTI.Config.HTTP.Port,
+			gcRTI.Config.HTTPS.Active,
+			gcRTI.Config.HTTPS.Port,
+			"available",
+		)
+	}
+
+	waitForShutdown( primaryHTTPS, primaryHTTP, internalWS, clusterMgr, deployMgr, lcWaitGroup, lcErrorChannel )
+}
+
+//-------------------------------------------------------------------
+// Function: bootstrapClusterApps
+//-------------------------------------------------------------------
+func bootstrapClusterApps( ctx context.Context, clusterMgr *ClusterManager, deployMgr *DeployManager ) []string {
+	if clusterMgr == nil {
+		if deployMgr != nil {
+			deployMgr.StartDeployedApps()
+		}
+		return nil
+	}
+
+	assignedGroups := clusterMgr.WaitForInitialAssignment( ctx )
+
+	if deployMgr != nil {
+		clusterMgr.SetOnDispatchGroupsChanged( func( groups []string ) {
+			deployMgr.ReconcileAppsForGroups( context.Background(), groups )
+		} )
+		assignedGroups = clusterMgr.SelfDispatchGroups()
+		deployMgr.ReconcileAppsForGroups( context.Background(), assignedGroups )
+	} else {
+		assignedGroups = clusterMgr.SelfDispatchGroups()
+	}
+
+	return assignedGroups
 }
 
 //-------------------------------------------------------------------
@@ -93,6 +156,13 @@ func normalizeMetricsPath( asMetricsPath string ) string {
 // Function: newPrimaryMux
 //-------------------------------------------------------------------
 func newPrimaryMux( acTunnel *TunnelStart, asHealthPath string, abMetricsEnabled bool, asMetricsPath string, acDeployMgr *DeployManager, asDeployPath string ) *http.ServeMux {
+	return newPrimaryMuxWithCluster( acTunnel, asHealthPath, abMetricsEnabled, asMetricsPath, acDeployMgr, asDeployPath, nil, "" )
+}
+
+//-------------------------------------------------------------------
+// Function: newPrimaryMuxWithCluster
+//-------------------------------------------------------------------
+func newPrimaryMuxWithCluster( acTunnel *TunnelStart, asHealthPath string, abMetricsEnabled bool, asMetricsPath string, acDeployMgr *DeployManager, asDeployPath string, acClusterMgr *ClusterManager, asClusterStatusPath string ) *http.ServeMux {
 	primaryMux := http.NewServeMux()
 	if lsHealthPath := strings.TrimPrefix( strings.TrimSpace( asHealthPath ), "/" ); lsHealthPath != "" {
 		primaryMux.HandleFunc( fmt.Sprintf( "GET /%s", lsHealthPath ), func(w http.ResponseWriter, r *http.Request ) {
@@ -111,6 +181,10 @@ func newPrimaryMux( acTunnel *TunnelStart, asHealthPath string, abMetricsEnabled
 		primaryMux.HandleFunc( fmt.Sprintf( "GET /%s", lsDeployPath ), handler )
 		primaryMux.HandleFunc( fmt.Sprintf( "POST /%s", lsDeployPath ), handler )
 	}
+	if acClusterMgr != nil {
+		lsClusterStatusPath := normalizeClusterStatusPath( asClusterStatusPath )
+		primaryMux.HandleFunc( fmt.Sprintf( "GET /%s", lsClusterStatusPath ), clusterStatusHandler( acClusterMgr ) )
+	}
 	primaryMux.HandleFunc( "/", primaryPassThroughHandler( acTunnel ) )
 	return primaryMux
 }
@@ -118,8 +192,8 @@ func newPrimaryMux( acTunnel *TunnelStart, asHealthPath string, abMetricsEnabled
 //-------------------------------------------------------------------
 // Function: startHTTPSServer
 //-------------------------------------------------------------------
-func startHTTPSServer( acTunnel *TunnelStart, acDeployMgr *DeployManager, acWaitGroup *sync.WaitGroup, acErrorChannel chan error ) ( *http.Server ) {
-	primaryMux := newPrimaryMux( acTunnel, gcRTI.Config.HTTPS.HealthPath, gcRTI.Config.HTTPS.MetricsEnabled, gcRTI.Config.HTTPS.MetricsPath, acDeployMgr, gcRTI.Config.Deploy.Path )
+func startHTTPSServer( acTunnel *TunnelStart, acDeployMgr *DeployManager, acClusterMgr *ClusterManager, acWaitGroup *sync.WaitGroup, acErrorChannel chan error ) ( *http.Server ) {
+	primaryMux := newPrimaryMuxWithCluster( acTunnel, gcRTI.Config.HTTPS.HealthPath, gcRTI.Config.HTTPS.MetricsEnabled, gcRTI.Config.HTTPS.MetricsPath, acDeployMgr, gcRTI.Config.Deploy.Path, acClusterMgr, gcRTI.Config.Cluster.StatusPath )
 
 	primaryHTTPS := &http.Server{
 		Addr:              fmt.Sprintf(":%d", gcRTI.Config.HTTPS.Port),
@@ -143,6 +217,9 @@ func startHTTPSServer( acTunnel *TunnelStart, acDeployMgr *DeployManager, acWait
 		if acDeployMgr != nil && acDeployMgr.appsPath != "" {
 			log.Printf("HTTPS deploy endpoint enabled at https://localhost%s/%s", primaryHTTPS.Addr, normalizeDeployPath( gcRTI.Config.Deploy.Path ))
 		}
+		if acClusterMgr != nil {
+			log.Printf("HTTPS cluster status endpoint enabled at https://localhost%s/%s", primaryHTTPS.Addr, normalizeClusterStatusPath( gcRTI.Config.Cluster.StatusPath ))
+		}
 		if err := primaryHTTPS.ListenAndServeTLS( gcRTI.Config.HTTPS.CertFile, gcRTI.Config.HTTPS.KeyFile ); err != nil && ! errors.Is(err, http.ErrServerClosed) {
 			acErrorChannel <- err
 		}
@@ -154,8 +231,8 @@ func startHTTPSServer( acTunnel *TunnelStart, acDeployMgr *DeployManager, acWait
 //-------------------------------------------------------------------
 // Function: startHTTPServer
 //-------------------------------------------------------------------
-func startHTTPServer( acTunnel *TunnelStart, acDeployMgr *DeployManager, acWaitGroup *sync.WaitGroup, acErrorChannel chan error ) ( *http.Server ) {
-	primaryMux := newPrimaryMux( acTunnel, gcRTI.Config.HTTP.HealthPath, gcRTI.Config.HTTP.MetricsEnabled, gcRTI.Config.HTTP.MetricsPath, acDeployMgr, gcRTI.Config.Deploy.Path )
+func startHTTPServer( acTunnel *TunnelStart, acDeployMgr *DeployManager, acClusterMgr *ClusterManager, acWaitGroup *sync.WaitGroup, acErrorChannel chan error ) ( *http.Server ) {
+	primaryMux := newPrimaryMuxWithCluster( acTunnel, gcRTI.Config.HTTP.HealthPath, gcRTI.Config.HTTP.MetricsEnabled, gcRTI.Config.HTTP.MetricsPath, acDeployMgr, gcRTI.Config.Deploy.Path, acClusterMgr, gcRTI.Config.Cluster.StatusPath )
 
 	primaryHTTP := &http.Server{
 		Addr:              fmt.Sprintf( ":%d", gcRTI.Config.HTTP.Port ),
@@ -176,6 +253,9 @@ func startHTTPServer( acTunnel *TunnelStart, acDeployMgr *DeployManager, acWaitG
 		}
 		if acDeployMgr != nil && acDeployMgr.appsPath != "" {
 			log.Printf( "HTTP deploy endpoint enabled at http://localhost%s/%s", primaryHTTP.Addr, normalizeDeployPath( gcRTI.Config.Deploy.Path ) )
+		}
+		if acClusterMgr != nil {
+			log.Printf( "HTTP cluster status endpoint enabled at http://localhost%s/%s", primaryHTTP.Addr, normalizeClusterStatusPath( gcRTI.Config.Cluster.StatusPath ) )
 		}
 		if err := primaryHTTP.ListenAndServe(); err != nil && !errors.Is( err, http.ErrServerClosed ) {
 			acErrorChannel <- err
@@ -227,7 +307,7 @@ func startInternalWSServer( acTunnel *TunnelStart, acWaitGroup *sync.WaitGroup, 
 //-------------------------------------------------------------------
 // Function: waitForShutdown
 //-------------------------------------------------------------------
-func waitForShutdown( acHTTPSServer, acHTTPServer, acWSServer *http.Server, acWaitGroup *sync.WaitGroup, acErrorChannel chan error ) {
+func waitForShutdown( acHTTPSServer, acHTTPServer, acWSServer *http.Server, acClusterMgr *ClusterManager, acDeployMgr *DeployManager, acWaitGroup *sync.WaitGroup, acErrorChannel chan error ) {
 	lcMainContext, lcCancelFunc := signal.NotifyContext( context.Background(), os.Interrupt, syscall.SIGTERM )
 	defer lcCancelFunc()
 
@@ -247,8 +327,18 @@ func waitForShutdown( acHTTPSServer, acHTTPServer, acWSServer *http.Server, acWa
 			shutdownCtx, cancel := context.WithTimeout( context.Background(), 10*time.Second )
 			defer cancel()
 
+			if acClusterMgr != nil {
+				if err := acClusterMgr.Shutdown( shutdownCtx ); err != nil {
+					log.Printf( "cluster manager shutdown error: %v", err )
+				}
+			}
 			if acHTTPSServer != nil { acHTTPSServer.Shutdown( shutdownCtx ) }
 			if acHTTPServer != nil { acHTTPServer.Shutdown( shutdownCtx ) }
+			if acDeployMgr != nil {
+				if err := acDeployMgr.Shutdown( shutdownCtx ); err != nil {
+					log.Printf( "deploy manager shutdown error: %v", err )
+				}
+			}
 			if acWSServer != nil { acWSServer.Shutdown( shutdownCtx ) }
 			log.Println( "all servers stopped cleanly" )
 	}
@@ -280,7 +370,22 @@ func (w *WSWorkerConn) sendRequest(meta TunnelRequestMeta, body []byte) error {
 // Function: close
 //-------------------------------------------------------------------
 func (w *WSWorkerConn) close() {
-	_ = w.conn.Close()
+	if w == nil {
+		return
+	}
+	w.closeOnce.Do(func() {
+		if w.conn == nil {
+			return
+		}
+		w.writeMu.Lock()
+		_ = w.conn.SetWriteDeadline(time.Now().Add(time.Second))
+		_ = w.conn.WriteMessage(
+			websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseGoingAway, "application stopped"),
+		)
+		w.writeMu.Unlock()
+		_ = w.conn.Close()
+	})
 }
 
 type pendingShard struct {
@@ -306,11 +411,13 @@ type appState struct {
 // TunnelStart manages active WebSocket connections, per-app concurrency limits,
 // and a sharded map of active streaming responses.
 type TunnelStart struct {
-	mu           sync.RWMutex
-	apps         map[string]*appState
-	defaultLimit int
-	appLimits    map[string]int
-	startedAt    time.Time
+	mu               sync.RWMutex
+	apps             map[string]*appState
+	defaultLimit     int
+	appLimits        map[string]int
+	startedAt        time.Time
+	clusterMgr       *ClusterManager
+	dispatchProvider DispatchConfigProvider
 
 	totalRequests     atomic.Int64
 	completedRequests atomic.Int64
@@ -318,6 +425,51 @@ type TunnelStart struct {
 	rejectedRequests  atomic.Int64
 
 	shards [pendingShardCount]pendingShard
+}
+
+//-------------------------------------------------------------------
+// Function: SetClusterManager
+//-------------------------------------------------------------------
+func (r *TunnelStart) SetClusterManager(cm *ClusterManager) {
+	r.mu.Lock()
+	r.clusterMgr = cm
+	r.mu.Unlock()
+}
+
+//-------------------------------------------------------------------
+// Function: getClusterManager
+//-------------------------------------------------------------------
+func (r *TunnelStart) getClusterManager() *ClusterManager {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.clusterMgr
+}
+
+//-------------------------------------------------------------------
+// Function: SetDispatchProvider
+//-------------------------------------------------------------------
+func (r *TunnelStart) SetDispatchProvider(p DispatchConfigProvider) {
+	r.mu.Lock()
+	r.dispatchProvider = p
+	r.mu.Unlock()
+}
+
+//-------------------------------------------------------------------
+// Function: ResolveAppGroup
+//-------------------------------------------------------------------
+func (r *TunnelStart) ResolveAppGroup(appName string) string {
+	r.mu.RLock()
+	provider := r.dispatchProvider
+	clusterMgr := r.clusterMgr
+	r.mu.RUnlock()
+
+	if provider != nil {
+		return provider.AppGroup(appName)
+	}
+	if clusterMgr != nil {
+		return clusterMgr.ResolveAppGroup(appName)
+	}
+	return defaultDispatchGroup
 }
 
 //-------------------------------------------------------------------
@@ -429,6 +581,43 @@ func (r *TunnelStart) stop(appKey string, target *WSWorkerConn) {
 	r.mu.Unlock()
 	target.close()
 	log.Printf("started internal websocket for app=%q", appKey)
+}
+
+//-------------------------------------------------------------------
+// Function: DisconnectApp
+//-------------------------------------------------------------------
+func (r *TunnelStart) DisconnectApp(appName string) int {
+	appName = strings.TrimSpace(appName)
+	if r == nil || appName == "" {
+		return 0
+	}
+
+	var workersToClose []*WSWorkerConn
+
+	r.mu.Lock()
+	for appKey, st := range r.apps {
+		if st.appName != appName {
+			continue
+		}
+		if len(st.workers) > 0 {
+			workersToClose = append(workersToClose, st.workers...)
+			st.workers = nil
+			st.rrIndex = 0
+		}
+		if len(st.sem) == 0 {
+			delete(r.apps, appKey)
+		}
+	}
+	r.mu.Unlock()
+
+	for _, w := range workersToClose {
+		w.close()
+	}
+
+	if len(workersToClose) > 0 {
+		log.Printf("disconnected %d internal websocket worker(s) for app=%q", len(workersToClose), appName)
+	}
+	return len(workersToClose)
 }
 
 //-------------------------------------------------------------------
@@ -574,6 +763,7 @@ func (r *TunnelStart) metricsSnapshot() MetricsSnapshot {
 	activeWorkers := 0
 
 	r.mu.RLock()
+	clusterMgr := r.clusterMgr
 	for appKey, st := range r.apps {
 		workerCount := len(st.workers)
 		inflightCount := len(st.sem)
@@ -614,6 +804,10 @@ func (r *TunnelStart) metricsSnapshot() MetricsSnapshot {
 		})
 	}
 	r.mu.RUnlock()
+
+	for i := range apps {
+		apps[i].DispatchGroup = r.ResolveAppGroup(apps[i].AppName)
+	}
 
 	sort.Slice(apps, func(i, j int) bool {
 		return apps[i].AppKey < apps[j].AppKey
@@ -658,6 +852,12 @@ func (r *TunnelStart) metricsSnapshot() MetricsSnapshot {
 		uptime = 0
 	}
 
+	var clusterSnap *ClusterSnapshot
+	if clusterMgr != nil {
+		snap := clusterMgr.Snapshot()
+		clusterSnap = &snap
+	}
+
 	return MetricsSnapshot{
 		Timestamp:     now,
 		StartedAt:     r.startedAt,
@@ -679,6 +879,7 @@ func (r *TunnelStart) metricsSnapshot() MetricsSnapshot {
 			MemorySysBytes:   memStats.Sys,
 			NumGC:            memStats.NumGC,
 		},
+		Cluster: clusterSnap,
 	}
 }
 
@@ -957,7 +1158,25 @@ func primaryPassThroughHandler(reg *TunnelStart) http.HandlerFunc {
 			StartTS: startTS,
 		}
 
-		stream, cleanup, err := reg.openStream(appKey, meta, bodyBytes)
+		targetGroup := reg.ResolveAppGroup(appName)
+		clusterMgr := reg.getClusterManager()
+
+		var (
+			stream  *PendingStream
+			cleanup func(bool)
+		)
+		if clusterMgr == nil {
+			stream, cleanup, err = reg.openStream(appKey, meta, bodyBytes)
+		} else if clusterMgr.IsSelfInGroup(targetGroup) {
+			stream, cleanup, err = reg.openStream(appKey, meta, bodyBytes)
+			if err != nil && !errors.Is(err, ErrTooManyInFlight) {
+				if proxyStream, proxyCleanup, proxyErr := clusterMgr.OpenProxyStream(r.Context(), targetGroup, meta, bodyBytes); proxyErr == nil {
+					stream, cleanup, err = proxyStream, proxyCleanup, nil
+				}
+			}
+		} else {
+			stream, cleanup, err = clusterMgr.OpenProxyStream(r.Context(), targetGroup, meta, bodyBytes)
+		}
 		if err != nil {
 			switch {
 			case errors.Is(err, ErrTooManyInFlight):
